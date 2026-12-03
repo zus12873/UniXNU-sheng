@@ -30,15 +30,39 @@ remains available while enrollment is busy. The GUI never supplies a trusted UID
 or arbitrary command path. The daemon never executes shell text from the GUI.
 Root privileges apply to this service's fixed actions. This does not grant the GUI
 all TCC permissions, Apple Secure Enclave/Touch ID identity, login authorization,
-secure tokens, full-disk access or keychain unlock. A headless privileged Authorization Plug-in handles the screensaver right, checks
-that the console is locked and owned by the configured UID, checks an available
-username context, and allows only a successful protected CLI identify. It refuses
-unrelated users/unlocked sessions, bounds the child to 20 seconds and keeps the
-original password rule as the second branch of a k-of-n=1 policy. Custom/managed
-screensaver rules are retained. It does not modify system.login.console or provide
-first-boot login, CryptoTokenKit or keychain unsealing. The original rule is saved
-under /var/db/sheng-fp/screensaver-original.plist and restored on uninstall.
-Create /var/db/sheng-fp/lockscreen_disabled to disable this mechanism immediately.
+secure tokens, full-disk access or keychain unlock.
+
+### Lock Screen and screensaver policy
+
+By default, boot provisioning keeps macOS's stock `system.login.screensaver` rule
+(`["use-login-window-ui"]`) so `loginwindow` renders the native full-screen wallpaper
+and clock Lock Screen instead of falling back to `SecurityAgent`'s legacy black
+password modal. On every boot without explicit opt-in, `bootstrap.sh` runs
+`sheng-fp-login-policy --disable` so persistent Data volumes rewritten by older builds
+automatically restore stock `["use-login-window-ui"]` (using
+`/var/db/sheng-fp/screensaver-original.plist`, or falling back to
+`org.unixnu.sheng-fingerprint.password-fallback` / the stock `use-login-window-ui` rule
+if the backup is missing or corrupt). Custom/managed third-party screensaver rules are
+never modified. `sudo` PAM fingerprint authentication, `Xiaomi Fingerprint.app`,
+enrollment and `sheng-fp-cli` remain fully active under this default.
+
+To explicitly opt in to the headless privileged `SecurityAgent` screensaver
+Authorization Plug-in (which replaces the native wallpaper Lock Screen with
+`SecurityAgent`'s password modal), create a root-owned, non-group/world-writable marker
+file `/var/db/sheng-fp/screensaver_enabled` (for example
+`sudo install -o root -g wheel -m 600 /dev/null /var/db/sheng-fp/screensaver_enabled`)
+and reboot (or run
+`sudo /Library/PrivilegedHelperTools/org.unixnu.sheng-fingerprint/sheng-fp-login-policy --enable`).
+When opted in, the plug-in checks that the console is locked and owned by the configured
+UID, checks an enrolled template database (`db.bin`) and optional username context, and
+allows only a successful protected CLI identify. It refuses unrelated users/unlocked
+sessions, bounds the child to 12 seconds and keeps the original password rule as the
+second branch of a `k-of-n=1` policy. It does not modify `system.login.console` or
+provide first-boot login, CryptoTokenKit or keychain unsealing. The original rule is
+saved under `/var/db/sheng-fp/screensaver-original.plist` and removed after restoration.
+To return to the stock native Lock Screen, remove `/var/db/sheng-fp/screensaver_enabled`
+(or create `/var/db/sheng-fp/lockscreen_disabled`, which takes precedence and disables
+the plug-in immediately) and run `sheng-fp-login-policy --disable` or reboot.
 
 The App supports five templates, streamed enrollment progress, local display
 names, deletion and a sudo switch. The stock TA has a pool of eight algorithm

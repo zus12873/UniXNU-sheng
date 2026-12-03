@@ -64,7 +64,22 @@ ditto "$base/ShengFingerprint.bundle" "$plugin/ShengFingerprint.bundle"
 chown -R root:wheel "$plugin/ShengFingerprint.bundle"; chmod -R go-w "$plugin/ShengFingerprint.bundle"
 # Keep stock macOS Lock Screen UI ("use-login-window-ui") unless explicitly opted in;
 # replacing system.login.screensaver forces SecurityAgent's legacy black password modal.
-if [ -f /var/db/sheng-fp/screensaver_enabled ] && [ ! -L /var/db/sheng-fp/screensaver_enabled ] && [ ! -e /var/db/sheng-fp/lockscreen_disabled ]; then
+sheng_fp_screensaver_action() {
+ fp_dir=$1
+ fp_expected_uid=${2:-0}
+ fp_marker="$fp_dir/screensaver_enabled"
+ fp_disabled="$fp_dir/lockscreen_disabled"
+ if [ -f "$fp_marker" ] && [ ! -L "$fp_marker" ] && [ "$(stat -f '%u' "$fp_marker" 2>/dev/null || :)" = "$fp_expected_uid" ]; then
+  fp_marker_mode=$(stat -f '%Lp' "$fp_marker" 2>/dev/null || printf '777')
+  if [ $((0$fp_marker_mode & 022)) -eq 0 ] && [ ! -e "$fp_disabled" ] && [ ! -L "$fp_disabled" ]; then
+   printf '%s\n' --enable
+   return 0
+  fi
+ fi
+ printf '%s\n' --disable
+}
+fp_policy_action=$(sheng_fp_screensaver_action /var/db/sheng-fp 0)
+if [ "$fp_policy_action" = --enable ]; then
  "$helper/sheng-fp-login-policy" --enable || logger -t ShengFingerprint 'Screensaver policy retained; see login policy diagnostics'
 else
  "$helper/sheng-fp-login-policy" --disable || logger -t ShengFingerprint 'Screensaver policy restore skipped; see login policy diagnostics'
