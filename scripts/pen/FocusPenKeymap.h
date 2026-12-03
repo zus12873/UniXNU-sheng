@@ -53,8 +53,10 @@ static bool penKeyboardService(IOHIDServiceClientRef service) {
     CFTypeRef vid = IOHIDServiceClientCopyProperty(service, CFSTR("VendorID"));
     CFTypeRef pid = IOHIDServiceClientCopyProperty(service, CFSTR("ProductID"));
     CFTypeRef transport = IOHIDServiceClientCopyProperty(service, CFSTR("Transport"));
-    const bool match = penCFNumber(vid) == 0x22 && penCFNumber(pid) == 0x4d80 && transport &&
-        (CFEqual(transport, CFSTR("Bluetooth")) || CFEqual(transport, CFSTR("Bluetooth Low Energy"))) &&
+    const uint64_t p = penCFNumber(pid);
+    const bool match = penCFNumber(vid) == 0x22 && (p == 0x4d80 || p == 0x5081) && transport &&
+        (CFEqual(transport, CFSTR("Bluetooth")) || CFEqual(transport, CFSTR("Bluetooth Low Energy")) ||
+         CFEqual(transport, CFSTR("BluetoothLowEnergy"))) &&
         IOHIDServiceClientConformsTo(service, 1, 6);
     if (vid) CFRelease(vid);
     if (pid) CFRelease(pid);

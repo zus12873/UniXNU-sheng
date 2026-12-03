@@ -6,9 +6,11 @@
 // Exercise the production discovery callback without starting a Bluetooth client.
 @interface AddressFixture : NSObject
 @property id value;
-@property unsigned scans,connections;
+@property unsigned scans,connections,latencyRequests;
+@property NSInteger lastDesiredLatency;
 @property BOOL scanning;
 - (id)retrieveAddressForPeripheral:(CBPeripheral *)peripheral;
+- (void)setDesiredConnectionLatency:(NSInteger)latency forPeripheral:(CBPeripheral *)peripheral;
 @end
 @implementation AddressFixture
 - (id)retrieveAddressForPeripheral:(CBPeripheral *)peripheral { (void)peripheral; return self.value; }
@@ -19,13 +21,34 @@
 - (void)stopScan {self.scanning=NO;}
 - (void)connectPeripheral:(id)peer options:(id)options {(void)peer;(void)options;++self.connections;}
 - (void)cancelPeripheralConnection:(CBPeripheral *)peripheral { (void)peripheral; }
+- (void)setDesiredConnectionLatency:(NSInteger)latency forPeripheral:(CBPeripheral *)peripheral {
+    (void)peripheral; ++self.latencyRequests; self.lastDesiredLatency = latency;
+}
+@end
+@interface WrongLatencyABI : NSObject
+@end
+@implementation WrongLatencyABI
+- (void)setDesiredConnectionLatency:(int)latency forPeripheral:(CBPeripheral *)peripheral {
+    (void)latency; (void)peripheral; assert(!"wrong latency ABI must not be called");
+}
+@end
+@interface BleBatteryCharFixture : NSObject
+@property CBUUID *UUID;
+@property NSData *value;
+@property CBCharacteristicProperties properties;
+@property BOOL isNotifying;
+@end
+@implementation BleBatteryCharFixture
 @end
 @interface PeerFixture : NSObject
 @property NSUUID *identifier;
 @property CBPeripheralState state;
+@property (weak) id delegate;
+@property unsigned discoverServicesCalls;
 @end
 @implementation PeerFixture
 - (BOOL)isKindOfClass:(Class)cls { return cls == [CBPeer class] || [super isKindOfClass:cls]; }
+- (void)discoverServices:(NSArray *)services { (void)services; ++self.discoverServicesCalls; }
 @end
 @interface PairingFixture : NSObject
 @property unsigned responses;
@@ -185,8 +208,81 @@ static void testDockNoticeParsing(void) {
     m[@"Hall3"]=@"0";assert(!dockNoticeInput(m,1000).valid);
     puts("PASS dock snapshot: physical Hall fields independent of BLE identity, battery zero/unknown/stale/type bounds");
 }
+static void testLowLatencyAndBleBattery(void) {
+    assert(lowLatencyMethodCompatible([AddressFixture class]));
+    assert(!lowLatencyMethodCompatible([NSObject class]));
+    assert(!lowLatencyMethodCompatible([WrongLatencyABI class]));
+
+    PairingFixture *agent = [PairingFixture new];
+    agent.paired = YES;
+    ConsentStatusFixture *s = consentStatus(agent);
+    [s setValue:@YES forKey:@"disablePowerSourcePublish"];
+    [s setValue:@NO forKey:@"pairingPending"];
+    AddressFixture *central = [s valueForKey:@"central"];
+    PeerFixture *peer = [s valueForKey:@"target"];
+    peer.state = CBPeripheralStateConnected;
+
+    // Connected + already paired -> requests Low-Fixed (-8) once and discovers 180F Battery Service.
+    [s centralManager:(CBCentralManager *)central didConnectPeripheral:(CBPeripheral *)peer];
+    assert(central.latencyRequests == 1 && central.lastDesiredLatency == kShengPenConnectionLatencyLowFixed);
+    assert(peer.discoverServicesCalls == 1 && peer.delegate == s);
+
+    // Fast parameters (15 ms, latency 0): marks fast and does not schedule a second request.
+    [s centralManager:(CBCentralManager *)central didUpdateConnectionParameters:(CBPeripheral *)peer
+             interval:@15.0 latency:@0 supervisionTimeout:@720];
+    assert(![[s valueForKey:@"slowPenConnection"] boolValue]);
+    assert(central.latencyRequests == 1);
+
+    // Slow parameters (45 ms, latency 0): marks slow; manual second call caps at 2 attempts.
+    [s centralManager:(CBCentralManager *)central didUpdateConnectionParameters:(CBPeripheral *)peer
+             interval:@45.0 latency:@0 supervisionTimeout:@720];
+    assert([[s valueForKey:@"slowPenConnection"] boolValue]);
+    [s requestPenLowLatency];
+    assert(central.latencyRequests == 2);
+    [s requestPenLowLatency]; // capped at 2
+    assert(central.latencyRequests == 2);
+
+    // BLE 180F/2A19 notification updates live battery even when undocked.
+    BleBatteryCharFixture *ch = [BleBatteryCharFixture new];
+    ch.UUID = [CBUUID UUIDWithString:kShengPenBatteryLevelUUID];
+    const uint8_t pct84 = 84;
+    ch.value = [NSData dataWithBytes:&pct84 length:1];
+    [s peripheral:(CBPeripheral *)peer didUpdateValueForCharacteristic:(CBCharacteristic *)ch error:nil];
+    assert([[s valueForKey:@"bleBatteryPercent"] integerValue] == 84);
+
+    // Invalid >100 or wrong-length 2A19 notifications are ignored.
+    const uint8_t pctBad = 150;
+    ch.value = [NSData dataWithBytes:&pctBad length:1];
+    [s peripheral:(CBPeripheral *)peer didUpdateValueForCharacteristic:(CBCharacteristic *)ch error:nil];
+    assert([[s valueForKey:@"bleBatteryPercent"] integerValue] == 84);
+    const uint8_t pctTwo[2] = {50, 0};
+    ch.value = [NSData dataWithBytes:pctTwo length:2];
+    [s peripheral:(CBPeripheral *)peer didUpdateValueForCharacteristic:(CBCharacteristic *)ch error:nil];
+    assert([[s valueForKey:@"bleBatteryPercent"] integerValue] == 84);
+
+    // Unified resolution & IOPowerSources dictionary payload.
+    PenBatteryState undocked = resolvedBattery(@{}, NO, NO, YES, 84);
+    assert(undocked.has_percent && undocked.percent == 84 && undocked.charging == 0 && undocked.from_ble == 1);
+    NSDictionary *details = accessoryPowerDetails(peer.identifier.UUIDString, undocked);
+    assert([details[@"Type"] isEqual:@"Accessory Source"]);
+    assert([details[@"Accessory Category"] isEqual:@"Pencil"]);
+    assert([details[@"Current Capacity"] isEqual:@84]);
+    assert([details[@"Power Source State"] isEqual:@"Battery Power"]);
+    assert([details[@"Is Charging"] isEqual:@NO]);
+
+    // Disconnect / stopSession resets low-latency count, BLE battery, delegate, and advances generation.
+    const NSUInteger prevGen = [[s valueForKey:@"penLinkGeneration"] unsignedIntegerValue];
+    [s stopSession];
+    assert([[s valueForKey:@"lowLatencyRequests"] unsignedIntValue] == 0);
+    assert([[s valueForKey:@"bleBatteryPercent"] integerValue] == -1);
+    assert([[s valueForKey:@"penLinkGeneration"] unsignedIntegerValue] == prevGen + 1);
+    assert(peer.delegate == nil);
+
+    puts("PASS BLE low-latency (-8) & unified 180F/2A19 battery: ABI check, parameter tracking, retry cap, GATT parse, IOPowerSources payload, reset");
+}
 int main(void) {
     @autoreleasepool {testDockNoticeParsing();}
+    @autoreleasepool {testLowLatencyAndBleBattery();}
     @autoreleasepool {
         ConsentStatusFixture *idle=[ConsentStatusFixture new];
         [idle setValue:[NSObject new] forKey:@"item"];

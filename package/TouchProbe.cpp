@@ -21,12 +21,20 @@
 #include "AppsSmmuLock.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include "TouchPen.h"
+#include "TouchPenStroke.h"
 
 extern "C" bool native_hid_pen_report(int, int, unsigned, unsigned, int, int);
 extern "C" bool native_hid_pen_ble_sample(uint32_t *, uint64_t *, uint32_t *) __attribute__((weak_import));
 extern "C" { volatile uint32_t native_pen_thp_diag[8]; }
 static uint64_t penPressureTime;
 static unsigned penPressure, penButtons;
+
+static inline uint64_t penTicksToNs(uint64_t ticks)
+{
+    uint64_t ns = 0;
+    if (ticks) absolutetime_to_nanoseconds(ticks, &ns);
+    return ns;
+}
 
 extern "C" void sheng_pen_update(unsigned kind, unsigned value)
 {
@@ -982,17 +990,45 @@ static void touchThread(void *, wait_result_t) {
             native_pen_thp_diag[4] = ((penModel & 0xffu) << 16) | ((static_cast<uint32_t>(result) & 0xffu) << 8) | status;
             IOLog("[sheng-pen] controller mode=%u rc=%d ack=%u\n", penModel, result, status);
         }
-        bool penActive = false, penStream = false;
-        shengPen::Point penPoint = {};
-        unsigned misses = 0;
-        uint64_t penTimeout = 0, lastPen = 0;
-        nanoseconds_to_absolutetime(100000000ull, &penTimeout);
-        uint64_t pressureTimeout = 0;
-        nanoseconds_to_absolutetime(shengPen::pressureTimeoutNs, &pressureTimeout);
+        bool penStream = false;
+        penStroke::StrokeState penStrokeState = {};
+        uint64_t lastPenPollNs = 0;
+        const auto samplePenBle = [&](uint32_t &outPressure, uint64_t &outTimeNs,
+                                      uint32_t &outButtons, bool &outConnected) {
+            uint32_t blePressure = 0, bleButtons = 0;
+            uint64_t bleTime = 0;
+            const bool kernelBle = &native_hid_pen_ble_sample &&
+                native_hid_pen_ble_sample(&blePressure, &bleTime, &bleButtons);
+            const uint64_t pressureTime = kernelBle ? bleTime :
+                __atomic_load_n(&penPressureTime, __ATOMIC_ACQUIRE);
+            outPressure = kernelBle ? blePressure :
+                __atomic_load_n(&penPressure, __ATOMIC_RELAXED);
+            outButtons = kernelBle ? bleButtons :
+                __atomic_load_n(&penButtons, __ATOMIC_ACQUIRE);
+            outTimeNs = penTicksToNs(pressureTime);
+            outConnected = kernelBle || (pressureTime != 0);
+        };
+        const auto emitPenOutput = [&](const penStroke::Output &out, uint32_t buttons, bool wasInRange) {
+            if (out.action == penStroke::Action::ReleaseRange) {
+                native_hid_pen_report(out.x, out.y, 0, 0, 0, 0);
+                native_pen_thp_diag[7] = 0;
+            } else if (out.action == penStroke::Action::Emit) {
+                const unsigned flags = (out.inRange ? shengPen::inRange : 0u) |
+                    (out.tipDown ? shengPen::tip : 0u) | (buttons << 2);
+                native_pen_thp_diag[1] = native_pen_thp_diag[1] + 1;
+                native_pen_thp_diag[5] = static_cast<uint32_t>(out.x);
+                native_pen_thp_diag[6] = static_cast<uint32_t>(out.y);
+                native_pen_thp_diag[7] = static_cast<uint32_t>(out.pressure);
+                const bool sent = native_hid_pen_report(out.x, out.y, out.pressure, flags, out.tx, out.ty);
+                if (!sent && !wasInRange) penStrokeState.inRange = false;
+            }
+        };
         const auto releasePen = [&] {
-            if (penActive) native_hid_pen_report(penPoint.x, penPoint.y, 0, 0, 0, 0);
-            penActive = false;
-            misses = 0;
+            const auto out = penStrokeState.releaseRange();
+            if (out.action == penStroke::Action::ReleaseRange) {
+                native_hid_pen_report(out.x, out.y, 0, 0, 0, 0);
+                native_pen_thp_diag[7] = 0;
+            }
         };
         int lastFingerCount = 0;
         unsigned emptyFingerFrames = 0;
@@ -1004,8 +1040,13 @@ static void touchThread(void *, wait_result_t) {
         for (;;) {
             if (irqArmed) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-                if (penActive) assert_wait_deadline((event_t)&gTouchIrqEvents, THREAD_UNINT, lastPen + penTimeout);
-                else
+                if (penStrokeState.inRange) {
+                    const uint64_t nowTicks = mach_absolute_time();
+                    const uint64_t waitNs = penStrokeState.nextWaitNs(penTicksToNs(nowTicks));
+                    uint64_t waitTicks = 0;
+                    nanoseconds_to_absolutetime(waitNs ? waitNs : 1000000ull, &waitTicks);
+                    assert_wait_deadline((event_t)&gTouchIrqEvents, THREAD_UNINT, nowTicks + waitTicks);
+                } else
 #endif
                 assert_wait((event_t)&gTouchIrqEvents, THREAD_UNINT);
                 if (gTouchIrqEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
@@ -1013,7 +1054,26 @@ static void touchThread(void *, wait_result_t) {
                 seen = gTouchIrqEvents;
             }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-            if (penActive && mach_absolute_time() - lastPen >= penTimeout) releasePen();
+            if (penStrokeState.inRange) {
+                const uint64_t wakeNs = penTicksToNs(mach_absolute_time());
+                const uint64_t coordAge = wakeNs >= penStrokeState.lastCoordNs ? wakeNs - penStrokeState.lastCoordNs : 0;
+                const bool checkNow = penStrokeState.tipDown
+                    ? (coordAge >= penStroke::pressedWakePollNs &&
+                       (wakeNs < lastPenPollNs || wakeNs - lastPenPollNs >= 20000000ull))
+                    : (coordAge >= penStroke::hoverPositionAgeNs);
+                if (checkNow) {
+                    uint32_t bp = 0, bb = 0;
+                    uint64_t bts = 0;
+                    bool bconn = false;
+                    samplePenBle(bp, bts, bb, bconn);
+                    // Sample the clock after the pressure timestamp: a BLE update
+                    // on another CPU can be newer than wakeNs.
+                    const uint64_t afterNs = penTicksToNs(mach_absolute_time());
+                    lastPenPollNs = afterNs;
+                    const auto out = penStrokeState.onTimeoutTick(afterNs, bp, bts, bconn);
+                    emitPenOutput(out, bb, true);
+                }
+            }
 #endif
             native_touch_cost[0] = native_touch_cost[0] + 1;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -1060,7 +1120,7 @@ static void touchThread(void *, wait_result_t) {
                     case TouchLidLift: {
                         lastCounter = nvt_peek_counter(pk);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-                        if (penActive) releasePen();
+                        if (penStrokeState.inRange) releasePen();
                         penStream = false;
 #endif
                         publish(0, kNoContacts);   // the resting gate turns the first of these into one release
@@ -1124,33 +1184,29 @@ static void touchThread(void *, wait_result_t) {
                         suppressFingerBurst = false;
                     }
                     shengPen::Point point = {};
-                    if (penEnabled && shengPen::decode(payload, NVT_THP_PAYLOAD_LEN, penActive, point)) {
-                        lastPen = mach_absolute_time();
-                        touch_doze_contact(&doze, lastPen);
-                        uint32_t blePressure = 0, bleButtons = 0;
-                        uint64_t bleTime = 0;
-                        const bool kernelBle = &native_hid_pen_ble_sample &&
-                            native_hid_pen_ble_sample(&blePressure, &bleTime, &bleButtons);
-                        const uint64_t pressureTime = kernelBle ? bleTime :
-                            __atomic_load_n(&penPressureTime, __ATOMIC_ACQUIRE);
-                        const unsigned pressureValue = kernelBle ? blePressure :
-                            __atomic_load_n(&penPressure, __ATOMIC_RELAXED);
+                    if (penEnabled && shengPen::decode(payload, NVT_THP_PAYLOAD_LEN, penStrokeState.inRange, point)) {
+                        touch_doze_contact(&doze, mach_absolute_time());
+                        uint32_t bp = 0, bb = 0;
+                        uint64_t bts = 0;
+                        bool bconn = false;
+                        samplePenBle(bp, bts, bb, bconn);
                         // Sample the clock after the pressure timestamp: a BLE
-                        // update on another CPU can be newer than lastPen.
-                        const unsigned pressure = shengPen::currentPressure(pressureValue, pressureTime,
-                            mach_absolute_time(), pressureTimeout);
-                        const unsigned buttons = kernelBle ? bleButtons :
-                            __atomic_load_n(&penButtons, __ATOMIC_ACQUIRE);
-                        const unsigned flags = shengPen::inRange | (pressure ? shengPen::tip : 0) | (buttons << 2);
-                        penPoint = point;
-                        native_pen_thp_diag[1] = native_pen_thp_diag[1] + 1;
-                        native_pen_thp_diag[5] = static_cast<uint32_t>(point.x);
-                        native_pen_thp_diag[6] = static_cast<uint32_t>(point.y);
-                        native_pen_thp_diag[7] = static_cast<uint32_t>(pressure);
-                        penActive = native_hid_pen_report(point.x, point.y, pressure, flags, point.tiltX, point.tiltY) || penActive;
-                        misses = 0;
-                    } else if (penActive && ++misses >= 2) {
-                        releasePen();
+                        // update on another CPU can be newer than the frame arrival.
+                        const uint64_t nowNs = penTicksToNs(mach_absolute_time());
+                        lastPenPollNs = nowNs;
+                        const bool wasInRange = penStrokeState.inRange;
+                        const auto out = penStrokeState.onFrame(
+                            nowNs, point.x, point.y, point.tiltX, point.tiltY, bp, bts, bconn);
+                        emitPenOutput(out, bb, wasInRange);
+                    } else if (penStrokeState.inRange) {
+                        uint32_t bp = 0, bb = 0;
+                        uint64_t bts = 0;
+                        bool bconn = false;
+                        samplePenBle(bp, bts, bb, bconn);
+                        const uint64_t nowNs = penTicksToNs(mach_absolute_time());
+                        lastPenPollNs = nowNs;
+                        const auto out = penStrokeState.onMissedFrame(nowNs, bp, bts, bconn);
+                        emitPenOutput(out, bb, true);
                     }
                     // This payload contains pen planes. It is never a full finger matrix.
                     if (++framesThisWake == macosTouchFrameBudget) {

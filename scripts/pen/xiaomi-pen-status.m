@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include "PenConnectionPolicy.h"
 #include "PenDockPolicy.h"
+#include "PenBatteryPolicy.h"
 #import "PenDockCapsule.h"
 #include "../../drivers/ShengHidInput/PenMotionSettings.h"
 #ifdef SHENG_PEN_LIVE_ACTIVITY
@@ -23,6 +24,19 @@ extern bool sheng_pen_live_activity_show(bool docked, int32_t battery);
 extern void sheng_pen_live_activity_update_battery(int32_t battery);
 extern void sheng_pen_live_activity_dismiss(void);
 #endif
+
+// Weak-linked IOPowerSources accessory publication (referenced from
+// Allenwdk/NativeFocusPenPro/UkePenRadio.m). Fails silently if unprivileged.
+typedef struct OpaqueIOPSPowerSourceID *IOPSPowerSourceID;
+extern IOReturn IOPSCreatePowerSource(IOPSPowerSourceID *source) __attribute__((weak_import));
+extern IOReturn IOPSSetPowerSourceDetails(IOPSPowerSourceID source, CFDictionaryRef details) __attribute__((weak_import));
+extern IOReturn IOPSReleasePowerSource(IOPSPowerSourceID source) __attribute__((weak_import));
+
+// CBCentralManagerConnectionLatencyToString names -8 Low-Fixed
+// (referenced from Allenwdk/NativeFocusPenPro/UkePenRadio.m).
+static const NSInteger kShengPenConnectionLatencyLowFixed = -8;
+static NSString *const kShengPenBatteryServiceUUID = @"180F";
+static NSString *const kShengPenBatteryLevelUUID = @"2A19";
 
 // These native selectors are private and version-sensitive. Validate their ABI before use.
 // Pairing and key storage stay inside Apple's bluetoothd; no parallel HCI/SMP stack.
@@ -35,6 +49,7 @@ extern void sheng_pen_live_activity_dismiss(void);
 @interface CBCentralManager (ShengPenNative)
 - (id)sharedPairingAgent;
 - (id)retrieveAddressForPeripheral:(CBPeripheral *)peripheral;
+- (void)setDesiredConnectionLatency:(NSInteger)latency forPeripheral:(CBPeripheral *)peripheral;
 @end
 @protocol NativePenBluetooth
 + (id)sharedInstance;
@@ -186,6 +201,10 @@ static BOOL isXiaomiStylusDict(NSDictionary *d) {
     }
     return NO;
 }
+static BOOL isBleTransportName(NSString *transport) {
+    return [transport isEqual:@"Bluetooth"] || [transport isEqual:@"Bluetooth Low Energy"] ||
+           [transport isEqual:@"BluetoothLowEnergy"];
+}
 static BOOL penHidAttached(uint64_t address) {
     if (!address) return NO;
     io_iterator_t iterator = IO_OBJECT_NULL;
@@ -196,8 +215,7 @@ static BOOL penHidAttached(uint64_t address) {
     while ((service = IOIteratorNext(iterator))) {
         NSString *transport=CFBridgingRelease(IORegistryEntryCreateCFProperty(service,CFSTR("Transport"),NULL,0));
         id identity=CFBridgingRelease(IORegistryEntryCreateCFProperty(service,CFSTR("DeviceAddress"),NULL,0));
-        if(([transport isEqual:@"Bluetooth"] || [transport isEqual:@"Bluetooth Low Energy"]) &&
-            [normalizedAddress(identity) isEqual:target])found=YES;
+        if(isBleTransportName(transport) && [normalizedAddress(identity) isEqual:target])found=YES;
         IOObjectRelease(service);
     }
     IOObjectRelease(iterator);
@@ -214,8 +232,7 @@ static NSString *uniquePairedPenHid(id<NativePenBluetooth> bluetooth) {
             NSDictionary *d = CFBridgingRelease(raw);
             NSString *address = normalizedAddress(d[@"DeviceAddress"]);
             NSString *transport = d[@"Transport"];
-            if (address && isXiaomiStylusDict(d) &&
-                ([transport isEqual:@"Bluetooth"] || [transport isEqual:@"Bluetooth Low Energy"])) {
+            if (address && isXiaomiStylusDict(d) && isBleTransportName(transport)) {
                 id<NativePenBluetooth> device = [bluetooth deviceFromAddressString:address];
                 if (device && [device paired]) [addresses addObject:address];
             }
@@ -224,6 +241,41 @@ static NSString *uniquePairedPenHid(id<NativePenBluetooth> bluetooth) {
     }
     IOObjectRelease(iterator);
     return addresses.count == 1 ? addresses.anyObject : nil;
+}
+static BOOL lowLatencyMethodCompatible(Class cls) {
+    Method m = class_getInstanceMethod(cls, @selector(setDesiredConnectionLatency:forPeripheral:));
+    if (!m) return NO;
+    NSMethodSignature *s = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)];
+    return !strcmp(s.methodReturnType, "v") && s.numberOfArguments == 4 &&
+           !strcmp([s getArgumentTypeAtIndex:2], "q") && !strcmp([s getArgumentTypeAtIndex:3], "@");
+}
+static PenBatteryState resolvedBattery(NSDictionary *snapshot, BOOL docked, BOOL fresh,
+                                       BOOL bleConnected, NSInteger blePercent) {
+    const uint32_t validMask = fresh ? (uint32_t)number(snapshot, @"ValidMask") : 0u;
+    const BOOL pmicSocValid = fresh && (validMask & (1u << 4)) &&
+        [snapshot[@"Soc"] isKindOfClass:[NSNumber class]] && number(snapshot, @"Soc") <= 100;
+    const uint32_t txIout = [snapshot[@"TxIout"] isKindOfClass:[NSNumber class]] ? (uint32_t)number(snapshot, @"TxIout") : 0u;
+    const uint32_t txState = [snapshot[@"TxState"] isKindOfClass:[NSNumber class]] ? (uint32_t)number(snapshot, @"TxState") : 0u;
+    const int pmicCharging = pen_battery_pmic_charging(docked ? 1 : 0, validMask, txIout, txState);
+    return pen_battery_resolve(docked ? 1 : 0, pmicSocValid ? 1 : 0,
+                               pmicSocValid ? (unsigned)number(snapshot, @"Soc") : 0u,
+                               pmicCharging, bleConnected ? 1 : 0, (int)blePercent);
+}
+static NSDictionary *accessoryPowerDetails(NSString *peerId, PenBatteryState bat) {
+    if (!bat.has_percent || !peerId.length) return nil;
+    NSMutableDictionary *details = [@{
+        @"Type": @"Accessory Source",
+        @"Transport Type": @"Bluetooth Low Energy",
+        @"Name": @"Xiaomi Focus Pen",
+        @"Accessory Category": @"Pencil",
+        @"Accessory Identifier": peerId,
+        @"Is Present": @YES,
+        @"Current Capacity": @(bat.percent),
+        @"Max Capacity": @100,
+        @"Power Source State": bat.charging == 1 ? @"AC Power" : @"Battery Power",
+    } mutableCopy];
+    if (bat.charging >= 0) details[@"Is Charging"] = @(bat.charging == 1);
+    return details;
 }
 static BOOL pairingResponseCompatible(Class cls) {
     Method method = class_getInstanceMethod(cls, @selector(respondToPairingRequest:type:accept:data:));
@@ -285,7 +337,7 @@ static int instanceLock(void) {
     return fd;
 }
 
-@interface PenStatus : NSObject <NSApplicationDelegate, CBCentralManagerDelegate> {
+@interface PenStatus : NSObject <NSApplicationDelegate, CBCentralManagerDelegate, CBPeripheralDelegate> {
     PenConnectionPolicy policy;
     CBCentralManager *central;
     id<NativePenPairing> pairing;
@@ -295,6 +347,19 @@ static int instanceLock(void) {
     BOOL automatic, ownsConnection, pairingPending, manualPairing, profileRequested, pairingConsentSent, identityPaired;
     unsigned discoveries, rejectedAddresses, matchingDiscoveries;
     BOOL discoverySummaryLogged;
+    unsigned lowLatencyRequests;
+    BOOL slowPenConnection;
+    NSUInteger penLinkGeneration;
+    double lastBleIntervalMs;
+    NSInteger lastBleLatency;
+    CBCharacteristic *bleBatteryChar;
+    NSInteger bleBatteryPercent;
+    uint64_t nextBleBatteryReadMs;
+    BOOL bleBatteryServiceDiscovered;
+    IOPSPowerSourceID accessoryPowerSource;
+    NSInteger publishedPowerPercent, publishedPowerCharging;
+    NSString *publishedPowerPeer;
+    BOOL powerPublishFailed, disablePowerSourcePublish;
     NSString *lastState, *failure;
     NSStatusItem *item;
     NSMenuItem *stateRow, *batteryRow, *placementRow;
@@ -327,14 +392,28 @@ static int instanceLock(void) {
 - (void)powerStateChanged;
 - (void)ensurePowerNotifications;
 - (void)handleDockSnapshot:(NSDictionary *)snapshot now:(uint64_t)now;
+- (void)resetPenLinkTuning;
+- (void)requestPenLowLatency;
+- (void)startPenGattServices;
+- (void)publishAccessoryPower:(PenBatteryState)bat peerId:(NSString *)peerId;
+- (void)centralManager:(CBCentralManager *)manager didUpdateConnectionParameters:(CBPeripheral *)peripheral
+              interval:(NSNumber *)interval latency:(NSNumber *)latency supervisionTimeout:(NSNumber *)timeout;
 @end
 static void powerInterestChanged(void *context,io_service_t service,natural_t message,void *argument) {
     (void)service;(void)argument;
     if(message==kIOMessageServicePropertyChange)[(__bridge PenStatus *)context powerStateChanged];
 }
 @implementation PenStatus
-- (instancetype)initAutomatic:(BOOL)enabled menu:(BOOL)menu {
+- (instancetype)init {
     if ((self = [super init])) {
+        bleBatteryPercent = -1;
+        publishedPowerPercent = -1;
+        publishedPowerCharging = -2;
+    }
+    return self;
+}
+- (instancetype)initAutomatic:(BOOL)enabled menu:(BOOL)menu {
+    if ((self = [self init])) {
         automatic = enabled;
         [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"ShowDockNotice":@YES}];
         // Observation mode never creates a Bluetooth client or requests permissions.
@@ -568,6 +647,7 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     const BOOL enabled=[[NSUserDefaults standardUserDefaults] boolForKey:@"ShowDockNotice"];
     if(!enabled)return; // Still learn physical state while the preference is off.
     NSNumber *battery=dockNoticeBattery(snapshot,now);
+    if(!battery && bleBatteryPercent>=0 && bleBatteryPercent<=100)battery=@(bleBatteryPercent);
     if(notice && automatic && item) {
         const BOOL docked=notice==PenDockNoticeAttached;
         if(!dockCapsule)dockCapsule=[PenDockCapsule new];
@@ -589,14 +669,85 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
         @"pairedIdentityKnown":@(identityPaired),@"hidAttached":@(penHidAttached(targetAddress)),
         @"powerStateAvailable":@(power.count>0),@"powerErrors":@(number(power,@"Errors")),
         @"pressureServiceFresh":@(pressure.count>0),@"pressureServiceRunning":pressure[@"running"]?:@NO,
-        @"reports":pressure[@"reports"]?:@0,@"bridgeError":pressure[@"bridge_error"]?:@0};
+        @"reports":pressure[@"reports"]?:@0,@"bridgeError":pressure[@"bridge_error"]?:@0,
+        @"lowLatencyRequests":@(lowLatencyRequests),@"bleIntervalMs":@(lastBleIntervalMs),
+        @"bleLatency":@(lastBleLatency),@"bleBatteryAvailable":@(bleBatteryPercent>=0)};
     NSData *data=[NSJSONSerialization dataWithJSONObject:safe options:NSJSONWritingPrettyPrinted error:NULL];
     NSPasteboard *clipboard=[NSPasteboard generalPasteboard];[clipboard clearContents];
     [clipboard setString:[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] forType:NSPasteboardTypeString];
 }
+- (void)resetPenLinkTuning {
+    if ([target respondsToSelector:@selector(setDelegate:)]) target.delegate = nil;
+    lowLatencyRequests = 0;
+    slowPenConnection = NO;
+    ++penLinkGeneration;
+    lastBleIntervalMs = 0;
+    lastBleLatency = 0;
+    bleBatteryChar = nil;
+    bleBatteryServiceDiscovered = NO;
+    bleBatteryPercent = -1;
+    nextBleBatteryReadMs = 0;
+}
+- (void)requestPenLowLatency {
+    if (!automatic || !central || !target || target.state != CBPeripheralStateConnected ||
+        lowLatencyRequests >= 2 || !lowLatencyMethodCompatible([central class])) return;
+    ++lowLatencyRequests;
+    [central setDesiredConnectionLatency:kShengPenConnectionLatencyLowFixed forPeripheral:target];
+    fprintf(stderr, "xiaomi-pen-status: BLE low-latency (%ld) requested attempt=%u\n",
+            (long)kShengPenConnectionLatencyLowFixed, lowLatencyRequests);
+}
+- (void)startPenGattServices {
+    if (!automatic || !target || target.state != CBPeripheralStateConnected || bleBatteryServiceDiscovered ||
+        ![target respondsToSelector:@selector(setDelegate:)] ||
+        ![target respondsToSelector:@selector(discoverServices:)]) return;
+    bleBatteryServiceDiscovered = YES;
+    target.delegate = self;
+    [target discoverServices:@[[CBUUID UUIDWithString:kShengPenBatteryServiceUUID]]];
+}
+- (void)publishAccessoryPower:(PenBatteryState)bat peerId:(NSString *)peerId {
+    if (disablePowerSourcePublish || !automatic ||
+        &IOPSCreatePowerSource == NULL || &IOPSSetPowerSourceDetails == NULL || &IOPSReleasePowerSource == NULL)
+        return;
+    if (!bat.has_percent || !peerId.length) {
+        if (accessoryPowerSource) {
+            IOPSReleasePowerSource(accessoryPowerSource);
+            accessoryPowerSource = NULL;
+            publishedPowerPercent = -1;
+            publishedPowerCharging = -2;
+            publishedPowerPeer = nil;
+        }
+        return;
+    }
+    if (accessoryPowerSource && [peerId isEqualToString:publishedPowerPeer] &&
+        (NSInteger)bat.percent == publishedPowerPercent && bat.charging == publishedPowerCharging) return;
+    IOPSPowerSourceID source = accessoryPowerSource;
+    IOReturn rc = source ? kIOReturnSuccess : IOPSCreatePowerSource(&source);
+    if (rc == kIOReturnSuccess) {
+        NSDictionary *details = accessoryPowerDetails(peerId, bat);
+        rc = details ? IOPSSetPowerSourceDetails(source, (__bridge CFDictionaryRef)details) : kIOReturnBadArgument;
+    }
+    if (rc != kIOReturnSuccess) {
+        if (source) IOPSReleasePowerSource(source);
+        accessoryPowerSource = NULL;
+        publishedPowerPercent = -1;
+        publishedPowerCharging = -2;
+        publishedPowerPeer = nil;
+        if (!powerPublishFailed) {
+            fprintf(stderr, "xiaomi-pen-status: IOPowerSources publication unavailable rc=0x%x (menu/panel battery active)\n", (unsigned)rc);
+            powerPublishFailed = YES;
+        }
+        return;
+    }
+    powerPublishFailed = NO;
+    accessoryPowerSource = source;
+    publishedPowerPercent = (NSInteger)bat.percent;
+    publishedPowerCharging = bat.charging;
+    publishedPowerPeer = [peerId copy];
+}
 - (void)stopSession {
     if (central.isScanning) [central stopScan]; // Only this CBCentralManager's scan session.
     if (ownsConnection && target) [central cancelPeripheralConnection:target];
+    [self resetPenLinkTuning];
     ownsConnection = pairingPending = pairingConsentSent = NO;
 }
 - (void)retry:(id)sender {
@@ -618,6 +769,10 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     powerNotifyActive=NO;
     if(powerInterest){IOObjectRelease(powerInterest);powerInterest=IO_OBJECT_NULL;}
     if(powerNotifyPort){IONotificationPortDestroy(powerNotifyPort);powerNotifyPort=NULL;}
+    if(accessoryPowerSource && &IOPSReleasePowerSource != NULL) {
+        IOPSReleasePowerSource(accessoryPowerSource);
+        accessoryPowerSource = NULL;
+    }
 #ifdef SHENG_PEN_LIVE_ACTIVITY
     sheng_pen_live_activity_dismiss();
 #endif
@@ -676,7 +831,68 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
         }
         pairingPending = YES; [pairing pairPeer:target];
         fprintf(stderr, "xiaomi-pen-status: native pairing requested; awaiting confirmation\n");
+        return;
     }
+    if ([pairing isPeerPaired:target]) {
+        [self requestPenLowLatency];
+        [self startPenGattServices];
+    }
+}
+- (void)centralManager:(CBCentralManager *)manager didUpdateConnectionParameters:(CBPeripheral *)peripheral
+              interval:(NSNumber *)interval latency:(NSNumber *)latency supervisionTimeout:(NSNumber *)timeout {
+    if (manager != central || peripheral != target) return;
+    lastBleIntervalMs = interval.doubleValue;
+    lastBleLatency = latency.integerValue;
+    fprintf(stderr, "xiaomi-pen-status: BLE connection parameters interval=%.2fms latency=%ld timeout=%ld\n",
+            lastBleIntervalMs, (long)lastBleLatency, (long)timeout.integerValue);
+    slowPenConnection = pen_ble_connection_slow(lastBleIntervalMs, (int)lastBleLatency) != 0;
+    if (!slowPenConnection || lowLatencyRequests != 1) return;
+    const NSUInteger generation = penLinkGeneration;
+    __weak PenStatus *owner = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+        PenStatus *status = owner;
+        if (!status) return;
+        if (status->penLinkGeneration == generation && status->target == peripheral &&
+            status->slowPenConnection && status->lowLatencyRequests == 1) {
+            [status requestPenLowLatency];
+        }
+    });
+}
+- (void)peripheral:(CBPeripheral *)peripheral didDiscoverServices:(NSError *)error {
+    if (peripheral != target || error) return;
+    CBUUID *batteryUUID = [CBUUID UUIDWithString:kShengPenBatteryServiceUUID];
+    for (CBService *service in peripheral.services) {
+        if ([service.UUID isEqual:batteryUUID]) {
+            [peripheral discoverCharacteristics:@[[CBUUID UUIDWithString:kShengPenBatteryLevelUUID]] forService:service];
+            break;
+        }
+    }
+}
+- (void)peripheral:(CBPeripheral *)peripheral didDiscoverCharacteristicsForService:(CBService *)service error:(NSError *)error {
+    if (peripheral != target || error || ![service.UUID isEqual:[CBUUID UUIDWithString:kShengPenBatteryServiceUUID]]) return;
+    CBUUID *levelUUID = [CBUUID UUIDWithString:kShengPenBatteryLevelUUID];
+    for (CBCharacteristic *ch in service.characteristics) {
+        if (![ch.UUID isEqual:levelUUID]) continue;
+        bleBatteryChar = ch;
+        if (ch.properties & CBCharacteristicPropertyRead) {
+            nextBleBatteryReadMs = nowMs() + 5000;
+            [peripheral readValueForCharacteristic:ch];
+        }
+        if (ch.properties & (CBCharacteristicPropertyNotify | CBCharacteristicPropertyIndicate)) {
+            [peripheral setNotifyValue:YES forCharacteristic:ch];
+        }
+        break;
+    }
+}
+- (void)peripheral:(CBPeripheral *)peripheral didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic error:(NSError *)error {
+    if (peripheral != target || error || ![characteristic.UUID isEqual:[CBUUID UUIDWithString:kShengPenBatteryLevelUUID]]) return;
+    NSData *data = characteristic.value;
+    if (![data isKindOfClass:[NSData class]] || data.length != 1) return;
+    const uint8_t percent = ((const uint8_t *)data.bytes)[0];
+    if (percent > 100) return;
+    bleBatteryPercent = percent;
+    nextPollMs = 0;
+    if (item) [self tick];
 }
 - (void)recoverConnectionFailure:(NSError *)error {
     nextPollMs=0;
@@ -699,6 +915,8 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     if (agent == pairing && [self isTargetPeer:peer]) {
         pairingPending = NO; identityPaired = YES; failure = nil; policy.next_action_ms = 0; nextPollMs = 0;
         fprintf(stderr, "xiaomi-pen-status: exact pen native pairing completed\n");
+        [self requestPenLowLatency];
+        [self startPenGattServices];
         if (item) [self tick];
     }
 }
@@ -809,6 +1027,22 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     const BOOL idleUndockedUnpaired = !in.connected && !in.paired && !in.docked;
     if (action == PenUnavailable || action == PenExpired || !in.powered || idleUndockedUnpaired) [self stopSession];
     if (action == PenConnected && central.isScanning) [central stopScan];
+    if (automatic && in.connected && target && central.state == CBManagerStatePoweredOn) {
+        if (target.state == CBPeripheralStateConnected) {
+            if (!lowLatencyRequests) [self requestPenLowLatency];
+            if (!bleBatteryServiceDiscovered) [self startPenGattServices];
+            if (bleBatteryChar && (bleBatteryPercent < 0 || !bleBatteryChar.isNotifying) &&
+                (bleBatteryChar.properties & CBCharacteristicPropertyRead) && now >= nextBleBatteryReadMs) {
+                nextBleBatteryReadMs = now + (bleBatteryPercent < 0 ? 5000 : 60000);
+                [target readValueForCharacteristic:bleBatteryChar];
+            }
+        } else if (!ownsConnection && !manualPairing) {
+            // Hold a non-destructive client ref on the already-paired HID pen so
+            // low-latency (-8) negotiation and BLE 180F/2A19 battery stay live.
+            ownsConnection = YES;
+            [central connectPeripheral:target options:nil];
+        }
+    }
     if (!snapshot.count) state = @"系统尚未提供笔电源状态";
     else if (!automatic) state = @"只读观察笔状态，未启用蓝牙连接";
     else if (!bluetooth || !central) state = @"当前系统蓝牙接口不兼容";
@@ -879,9 +1113,14 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     }
     nextPollMs=now+((dockPolicy.stable || dockCapsule.visible || activeConnecting)?500:action==PenConnected?3000:action==PenUnavailable?2000:1000);
     if(![stateRow.title isEqual:state])stateRow.title=state;
-    const BOOL socKnown = fresh &&
-        (number(snapshot, @"ValidMask") & (1u << 4)) && [snapshot[@"Soc"] isKindOfClass:[NSNumber class]] && number(snapshot, @"Soc") <= 100;
-    NSString *batteryTitle = socKnown ? [NSString stringWithFormat:@"笔电量 %llu%%", (unsigned long long)number(snapshot, @"Soc")] : @"电量未知";
+    const BOOL bleLinkLive = in.connected && target && target.state == CBPeripheralStateConnected;
+    const PenBatteryState bat = resolvedBattery(snapshot, in.docked, fresh, bleLinkLive, bleBatteryPercent);
+    NSString *powerPeerId = target.identifier.UUIDString ?: (targetAddress ? addressText(targetAddress) : nil);
+    [self publishAccessoryPower:bat peerId:powerPeerId];
+    NSString *batteryTitle = !bat.has_percent ? @"电量未知" :
+        bat.charging == 1 ? [NSString stringWithFormat:@"笔电量 %u%%（充电中）", bat.percent] :
+        bat.from_ble ? [NSString stringWithFormat:@"笔电量 %u%%（蓝牙）", bat.percent] :
+        [NSString stringWithFormat:@"笔电量 %u%%", bat.percent];
     if(![batteryRow.title isEqual:batteryTitle])batteryRow.title=batteryTitle;
     const uint32_t placement = (1u << 5) | (1u << 6) | (1u << 8);
     const BOOL placementKnown = fresh && (number(snapshot, @"ValidMask") & placement) == placement &&
@@ -891,8 +1130,8 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     if(![placementRow.title isEqual:placementTitle])placementRow.title=placementTitle;
     NSString *tooltip=[NSString stringWithFormat:@"Xiaomi Pen · %@ · %@",state,batteryRow.title?:@"电量未知"];
     if(![item.button.toolTip isEqual:tooltip])item.button.toolTip=tooltip;
-    NSString *menuTitle=socKnown && [[NSUserDefaults standardUserDefaults] boolForKey:@"ShowBattery"]?
-        [NSString stringWithFormat:@" %llu%%",(unsigned long long)number(snapshot,@"Soc")]:@"";
+    NSString *menuTitle=bat.has_percent && [[NSUserDefaults standardUserDefaults] boolForKey:@"ShowBattery"]?
+        [NSString stringWithFormat:@" %u%%",bat.percent]:@"";
     if(![item.button.title isEqual:menuTitle])item.button.title=menuTitle;
     if(!panelVisible)return; // No offscreen labels, progress or layout work.
     if(![connectionDetail.stringValue isEqual:state])connectionDetail.stringValue=state;
@@ -908,7 +1147,11 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     }
     if(!number(health,@"input_access") && number(health,@"devices") && number(health,@"keymap_error"))service=@"笔压可用；侧键配置尚未就绪，请松开侧键等待。";
     if(![serviceDetail.stringValue isEqual:service])serviceDetail.stringValue=service;
-    panelText(batteryDetail,socKnown?[NSString stringWithFormat:@"电量  %llu%%",(unsigned long long)number(snapshot,@"Soc")]:@"电量  取下后可能暂不可读，放回磁吸处可刷新。");
+    NSString *batteryPanel = !bat.has_percent ? @"电量  等待磁吸或蓝牙连接后读取。" :
+        bat.charging == 1 ? [NSString stringWithFormat:@"电量  %u%%（磁吸充电中）", bat.percent] :
+        bat.from_ble ? [NSString stringWithFormat:@"电量  %u%%（蓝牙实时）", bat.percent] :
+        [NSString stringWithFormat:@"电量  %u%%", bat.percent];
+    panelText(batteryDetail,batteryPanel);
     panelText(placementDetail,placementRow.title?:@"磁吸状态未知");
     uint64_t reportTime=number(health,@"last_report_ms");
     unsigned pressure=reportTime && now>=reportTime && now-reportTime<=500 && number(health,@"running")?(unsigned)number(health,@"pressure"):0;
