@@ -28,6 +28,10 @@ power = 'int power(apple80211req &rq) {' + section('case kPower: {', 'case kScan
 power_get = 'int power_get(apple80211req &rq) { nw_wifi_status st; visible_status(st); uint32_t w[6]{}; w[0]' + section('case kPower: w[0]', 'case kState:') + '}\n'
 scan = 'int scan(apple80211req &rq, uint32_t type = kScanReq) { struct Out { uint8_t raw[5120]; } out{}; nw_wifi_status st; visible_status(st);' + section('case kScanReq: case kScanReqMultiple: {', 'case kAssociate:')
 auth = 'int auth(apple80211req &rq) { uint32_t w[4]{}; w[0]' + section('case kAuthType: w[0]', 'case kPowerSave:') + '}\n'
+cleanup_set = 'int protocol_cleanup_set(apple80211req &rq) {' + section('case kProtocolCleanupComplete: {', 'default: return EOPNOTSUPP;') + '\n'
+channels_info_get = 'int channels_info_get(apple80211req &rq) {' + section('case kChannelsInfo: {', 'case kDeviceTypeInDhcpAllow:') + '\n'
+dhcp_allow_get = 'int dhcp_allow_get(apple80211req &rq) {' + section('case kDeviceTypeInDhcpAllow: {', 'case kConnectionId:') + '\n'
+conn_id_get = 'int connection_id_get(apple80211req &rq) { nw_wifi_status st; visible_status(st);' + section('case kConnectionId: {', 'default: return EOPNOTSUPP;\n  }\n}') + '\n'
 
 prefix = r'''
 #include <cassert>
@@ -41,13 +45,14 @@ prefix = r'''
 #include "WifiScanPolicy.h"
 using test_user_addr_t = uintptr_t;
 #define user_addr_t test_user_addr_t
-struct apple80211req { uint32_t req_len; user_addr_t req_data; uint32_t req_kernel = 0; };
+struct apple80211req { uint32_t req_len; user_addr_t req_data; uint32_t req_kernel = 0; int32_t req_val = 0; };
 static bool copy_fault, gUserJoin, gKeyed, gKeepJoin, had_bssid, had_key;
 static sheng_wifi_air gAir;
 static uint64_t gLinkUpMs;
 static uint64_t continuous_ms() { return 100000; }
 static constexpr uint32_t kScanReq = 10, kScanTypeCached = 3;
 static bool gPower = true, gLinkSuppressed, gAssocModern, gJoinPending;
+static uint32_t gConnectionId, gLastCleanedConnectionId;
 static int gAssocResult, calls, connect_error;
 static int disconnects;
 static bool disconnect_queued, hold_disconnect;
@@ -55,6 +60,7 @@ static unsigned sleep_ms;
 static nw_wifi_status physical;
 static void nw_wifi_status_get_mock(nw_wifi_status *st) { *st = physical; }
 static void nw_wifi_disconnect_mock() { ++disconnects; disconnect_queued = true; }
+static int nw_wifi_teardown_pending_mock() { return disconnect_queued ? 1 : 0; }
 static int power_calls, last_power;
 static void nw_wifi_power_mock(int enabled) { power_calls++; last_power = enabled; }
 static void sheng_wifi_wake() {}
@@ -79,6 +85,7 @@ static void IOSleep(unsigned ms) {
 }
 #define nw_wifi_status_get nw_wifi_status_get_mock
 #define nw_wifi_disconnect nw_wifi_disconnect_mock
+#define nw_wifi_teardown_pending nw_wifi_teardown_pending_mock
 #define nw_wifi_power nw_wifi_power_mock
 // Stand-ins for the BSD event sink; production event serialization runs below.
 static int gIf = 1;
@@ -266,10 +273,42 @@ int main() {
     assert(sent[1].code == 9 && sent[1].data.size() == 556);
     memcpy(&actual, sent[1].data.data() + 16 + 0x214, 4);
     memcpy(&valid, sent[1].data.data() + 16 + 0x218, 4); assert(actual == 21 && valid == 1);
-    puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection and power-off/leave");
+    // Redundant SET POWER ON while already powered and connected must NOT nuke the live association.
+    gPower = true; gLinkSuppressed = false; physical.state = NW_STA_UP;
+    const int pcalls_before = power_calls, disc_before = disconnects;
+    off[2] = 1; assert(power(pr) == 0 && gPower && power_calls == pcalls_before && disconnects == disc_before);
+    // SET POWER ON while gPower==true but radio state is NW_STA_OFF still recovers the radio.
+    physical.state = NW_STA_OFF;
+    assert(power(pr) == 0 && gPower && power_calls == pcalls_before + 1 && last_power == 1);
+    // Preceding kDisassociate that synchronously cleared physical.state to IDLE still drains worker teardown before kAssociate.
+    rq = fixture(656, 32, 6);
+    physical.state = NW_STA_IDLE; disconnect_queued = true; hold_disconnect = false; gLinkSuppressed = true;
+    assert(associate(rq) == 0 && calls == 1 && !disconnect_queued && !gLinkSuppressed && sleep_ms == 10);
+    // Stalled pending teardown after kDisassociate times out kAssociate instead of overwriting the disconnect slot.
+    rq = fixture(656, 32, 6);
+    physical.state = NW_STA_IDLE; disconnect_queued = true; hold_disconnect = true; gLinkSuppressed = true;
+    assert(associate(rq) == ETIMEDOUT && calls == 0 && sleep_ms == 2000);
+    hold_disconnect = false; disconnect_queued = false; gLinkSuppressed = false;
+    // Connection ID, protocol cleanup complete, DHCP allow, and channels info IOCTLs.
+    gConnectionId = 0; gLastCleanedConnectionId = 0;
+    physical.state = NW_STA_UP; gJoinPending = true; on_connect_done(NW_RES_OK);
+    assert(gConnectionId == 1);
+    uint32_t cid = 0; apple80211req crq = {sizeof cid, reinterpret_cast<user_addr_t>(&cid)};
+    assert(connection_id_get(crq) == 0 && cid == 1);
+    apple80211req pcrq = {sizeof cid, reinterpret_cast<user_addr_t>(&cid)};
+    assert(protocol_cleanup_set(pcrq) == 0 && gLastCleanedConnectionId == 1);
+    apple80211req drq = {0, 0, 0, 77};
+    assert(dhcp_allow_get(drq) == 0 && drq.req_val == 0);
+    uint8_t chbuf[32]; memset(chbuf, 0xaa, sizeof chbuf);
+    apple80211req chq = {sizeof chbuf, reinterpret_cast<user_addr_t>(chbuf)};
+    assert(channels_info_get(chq) == 0);
+    uint32_t ch_ver = 0; uint16_t ch_cnt = 0xffff;
+    memcpy(&ch_ver, chbuf, 4); memcpy(&ch_cnt, chbuf + 0xc, 2);
+    assert(ch_ver == 1 && ch_cnt == 0);
+    puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain and Apple80211 status IOCTLs");
 }
 '''
-unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + notifications + callbacks + power + power_get + scan + auth + join + fixtures
+unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + notifications + callbacks + power + power_get + scan + auth + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
 (out / 'test.cpp').write_text(unit)
 subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
                 '-fsanitize=address,undefined', '-I', str(root / 'drivers/Ath12kWifi/include'), '-I', str(root / 'package'),

@@ -85,7 +85,7 @@ enum {
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
   kRadioInfo = 54, kMcs = 57, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254,
-  kAbortScan = 382,
+  kAbortScan = 382, kDeviceTypeInDhcpAllow = 552, kProtocolCleanupComplete = 560, kConnectionId = 563,
 };
 // The scan request's type field (offset 0x34): 3 asks for the results already held; the framework reads them at once, without waiting
 // for the scan-done event.
@@ -157,6 +157,7 @@ struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;   // in
 int gAssocResult = kAssocPending;
 bool gAssocModern;
 bool gJoinPending;
+uint32_t gConnectionId, gLastCleanedConnectionId;
 unsigned gScanCursor, gScanning;
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
 sheng_wifi_air gAir;
@@ -226,21 +227,25 @@ void disconnect_user() {
   post_link_down(false, 0);
   if (pending) post_association_result();
 }
-int drain_disconnect() {
-  disconnect_user(); sheng_wifi_wake();
+int wait_teardown() {
+  sheng_wifi_wake();
   // Ioctls run on the requesting process, independently of the station worker.
-  // Do not replace its one-slot DISCONNECT request with CONNECT before teardown.
+  // Do not replace its one-slot DISCONNECT request with CONNECT before teardown drains.
   for (unsigned waited = 0; waited < 2000; waited += 10) {
     nw_wifi_status current; nw_wifi_status_get(&current);
-    if (current.state < NW_STA_AUTH) { gLinkSuppressed = false; return 0; }
+    if (current.state < NW_STA_AUTH && !nw_wifi_teardown_pending()) { gLinkSuppressed = false; return 0; }
     IOSleep(10);
   }
   log(4, "wifi-net: disconnect did not drain within 2000 ms");
   return ETIMEDOUT;
 }
+int drain_disconnect() {
+  disconnect_user();
+  return wait_teardown();
+}
 void visible_status(nw_wifi_status &st) {
   nw_wifi_status_get(&st);
-  if (gPower && gLinkSuppressed && st.state < NW_STA_AUTH) gLinkSuppressed = false;
+  if (gPower && gLinkSuppressed && st.state < NW_STA_AUTH && !nw_wifi_teardown_pending()) gLinkSuppressed = false;
   if (!gPower || gLinkSuppressed) {
     st.state = NW_STA_IDLE; st.ssid_len = 0; memset(st.ssid, 0, sizeof st.ssid);
     memset(st.bssid, 0, sizeof st.bssid); st.freq_mhz = 0; st.signal_dbm = 0;
@@ -264,6 +269,7 @@ void on_connect_done(int result) {
   gAssocResult = result == NW_RES_OK ? kAssocOk : result == NW_RES_BAD_KEY ? kAssocBadKey : result == NW_RES_TIMEOUT ? kAssocTimeout : kAssocFailed;
   const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
   log(6, "wifi-net: join finished: module result %d", result);
+  if (result == NW_RES_OK && ++gConnectionId == 0) gConnectionId = 1;
   post_link(result == NW_RES_OK);
   if (pending) post_association_result();
   if (result == NW_RES_OK) {
@@ -624,12 +630,12 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } gPower = next; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
         nw_wifi_status current; nw_wifi_status_get(&current);
-        if (current.state >= NW_STA_AUTH) return EBUSY; // preserve pending teardown
+        if (current.state >= NW_STA_AUTH || nw_wifi_teardown_pending()) return EBUSY; // preserve pending teardown
         gLinkSuppressed = false;
       }
       // The channels asked for go with it (WifiScan.h sheng_wifi_scan_frequencies): every band took longer than the scan is waited for.
@@ -696,6 +702,11 @@ int apple80211(bool set, apple80211req &rq) {
         log(6, "wifi-net: switching network: draining state %u", current.state);
         int error = drain_disconnect(); if (error) return error;
         if (!gPower) return ENETDOWN;
+      } else if (nw_wifi_teardown_pending()) {
+        // A preceding kDisassociate or radio transition has not yet drained on the worker.
+        log(6, "wifi-net: waiting for pending teardown before join");
+        int error = wait_teardown(); if (error) return error;
+        if (!gPower) return ENETDOWN;
       }
       char pass[65]; memset(pass, 0, sizeof pass); if (hasKey) memcpy(pass, a.key, a.key_length);
       // cipher 6: the daemon already derived the pairwise master key (32 bytes); the module takes it as 64 hex digits
@@ -713,6 +724,16 @@ int apple80211(bool set, apple80211req &rq) {
     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
     case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
     case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
+    case kProtocolCleanupComplete: {
+      uint32_t id = 0;
+      if (rq.req_len >= sizeof id && rq.req_data) {
+        if (copy_in(rq, &id, sizeof id)) return EFAULT;
+      } else {
+        id = static_cast<uint32_t>(rq.req_val);
+      }
+      gLastCleanedConnectionId = id;
+      return 0;
+    }
     default: return EOPNOTSUPP;
     }
   }
@@ -761,6 +782,24 @@ int apple80211(bool set, apple80211req &rq) {
       return copy_out(rq, &out.res, sizeof out.res);
     }
     return ENOENT; }
+  case kChannelsInfo: {
+    // IO80211 passes a 0x2720-byte buffer and reads uint16_t channel count at offset 0xc.
+    // Returning version=1, count=0 yields an empty list cleanly instead of -3903.
+    const uint32_t hdr[4] = { 1, 0, 0, 0 };
+    return copy_out(rq, hdr, sizeof hdr);
+  }
+  case kDeviceTypeInDhcpAllow: {
+    // IO80211 passes req_len=0 and reads rq.req_val (0 = false, 1 = true).
+    if (rq.req_len == 0 || !rq.req_data) { rq.req_val = 0; return 0; }
+    const uint32_t allow = 0;
+    return copy_out(rq, &allow, sizeof allow);
+  }
+  case kConnectionId: {
+    // IO80211 passes req_len=4 and reads the raw uint32_t connection ID from req_data.
+    const uint32_t id = st.state == NW_STA_UP ? gConnectionId : 0;
+    if (rq.req_len == 0 || !rq.req_data) { rq.req_val = static_cast<int32_t>(id); return 0; }
+    return copy_out(rq, &id, sizeof id);
+  }
   default: return EOPNOTSUPP;
   }
 }
