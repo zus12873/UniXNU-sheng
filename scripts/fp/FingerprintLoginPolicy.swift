@@ -25,7 +25,9 @@ do {
   let a=try fm.attributesOfItem(atPath:backup.path)
   guard a[.type] as? FileAttributeType == .typeRegular,(a[.ownerAccountID] as? NSNumber)?.intValue == 0,((a[.posixPermissions] as? NSNumber)?.intValue ?? 0)&0o077 == 0 else {fail("Unsafe backup")}
   let original=try PropertyListSerialization.propertyList(from:Data(contentsOf:backup),format:nil) as! [String:Any]
-  try write(right,original);exit(0)
+  try write(right,original)
+  try? fm.removeItem(at:backup)
+  exit(0)
  }
  guard CommandLine.arguments[1]=="--enable" else {fail("Unknown action")}
  if ours {exit(0)}

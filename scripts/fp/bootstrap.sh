@@ -62,5 +62,11 @@ install -d -o root -g wheel -m 755 "$plugin"
 codesign --verify --strict "$base/ShengFingerprint.bundle"
 ditto "$base/ShengFingerprint.bundle" "$plugin/ShengFingerprint.bundle"
 chown -R root:wheel "$plugin/ShengFingerprint.bundle"; chmod -R go-w "$plugin/ShengFingerprint.bundle"
-"$helper/sheng-fp-login-policy" --enable || logger -t ShengFingerprint 'Screensaver policy retained; see login policy diagnostics'
+# Keep stock macOS Lock Screen UI ("use-login-window-ui") unless explicitly opted in;
+# replacing system.login.screensaver forces SecurityAgent's legacy black password modal.
+if [ -f /var/db/sheng-fp/screensaver_enabled ] && [ ! -L /var/db/sheng-fp/screensaver_enabled ] && [ ! -e /var/db/sheng-fp/lockscreen_disabled ]; then
+ "$helper/sheng-fp-login-policy" --enable || logger -t ShengFingerprint 'Screensaver policy retained; see login policy diagnostics'
+else
+ "$helper/sheng-fp-login-policy" --disable || logger -t ShengFingerprint 'Screensaver policy restore skipped; see login policy diagnostics'
+fi
 exec "$helper/sheng-fp-manager" --daemon
