@@ -115,13 +115,20 @@ OSData *answer(enum sheng_fp_answer kind)
 
 extern "C" OSObject *unixnu_dt_property_fallback(const IORegistryEntry *entry, const char *key, const void *caller)
 {
-    // Cheapest first: almost every miss is another key. The kext summary lookup takes a mutex, so not where that may not sleep.
-    if (!entry || !caller || !sheng_fp_key_wanted(key) || !preemption_enabled() || !enabled()) {
+    // Cheapest first: almost every miss is another key.
+    if (!entry || !caller || !sheng_fp_key_wanted(key) || !enabled()) {
         return nullptr;
     }
     const int isRoot = OSDynamicCast(IOPlatformExpertDevice, entry) != nullptr;
+    // IOPlatformExpertDevice::configureDefaults() runs during PE_init_iokit() before interrupts/preemption are enabled.
+    // answer(SHENG_FP_SERIAL) only reads the flattened device tree, hashes with bootstrapped SHA-256 and allocates an OSData
+    // (same allocator configureDefaults() uses for OSString::withCString); it never takes sKextSummariesLock.
     if (sheng_fp_public_serial(key, isRoot, platformSerialEnabled() ? 1 : 0)) {
         return answer(SHENG_FP_SERIAL);
+    }
+    // The kext summary lookup takes a mutex, so not where that may not sleep.
+    if (!preemption_enabled()) {
+        return nullptr;
     }
     OSKextLoadedKextSummary summary;
     if (OSKextGetLoadedKextSummaryForAddress(caller, &summary) != KERN_SUCCESS) {

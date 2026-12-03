@@ -109,10 +109,12 @@ def main() -> None:
                    'OSDynamicCast(IOPlatformExpertDevice, entry)', '"fp-identity"', 'SecureDTLookupEntry(',
                    '"unique-chip-id"', 'OSCompareAndSwapPtr(', 'SHA256_Final(', 'sheng_fp_product_id,'):
         require(marker in source, f'FairPlayIdentity.cpp lacks {marker!r}')
-    order = [source.index(m) for m in ('sheng_fp_key_wanted(key)', 'preemption_enabled()',
-                                       'sheng_fp_public_serial(key,',
-                                       'OSKextGetLoadedKextSummaryForAddress(caller, &summary)')]
-    require(order == sorted(order), 'FairPlayIdentity.cpp checks key, preemption, public serial, then kext summary')
+    fallback = source[source.index('extern "C" OSObject *unixnu_dt_property_fallback('):]
+    order = [fallback.index(m) for m in ('sheng_fp_key_wanted(key)', 'enabled()',
+                                         'sheng_fp_public_serial(key,',
+                                         'preemption_enabled()',
+                                         'OSKextGetLoadedKextSummaryForAddress(caller, &summary)')]
+    require(order == sorted(order), 'FairPlayIdentity.cpp checks key, enabled, public serial, preemption, then kext summary')
     require('IOLog(' not in source and 'fromPath(' not in source, 'FairPlayIdentity.cpp must not log or take the registry lock')
     build = (ROOT / 'scripts/build-gop-legacy-display-27.py').read_text()
     for marker in ("compile_cpp(KITS / 'FairPlayIdentity.cpp', AES_OUT / 'FairPlayIdentity.o'",
