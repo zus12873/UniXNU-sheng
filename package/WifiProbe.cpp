@@ -87,6 +87,7 @@ char native_wifi_note[128][112]; volatile uint32_t native_wifi_note_n;}
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
+extern "C" void sheng_wifi_awdl_start(const uint8_t mac[6]) __attribute__((weak_import));
 namespace {
 constexpr uint64_t kGcc = 0x100000, kTlmm = 0xf100000, kParf = 0x1c00000, kDbi = 0x60000000, kPhy = 0x1c06000, kTcsrClkref = 0x1fd5000;
 constexpr uint64_t kAtu = 0x60001000, kConfig = 0x60100000;
@@ -1050,6 +1051,7 @@ void netStart() {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // macOS: WifiNet.cpp defines no classes there (en0 is ShengEthernet of the original IONetworkingFamily).
     sheng_wifi_net_start(status.mac);
+    if (sheng_wifi_awdl_start) sheng_wifi_awdl_start(status.mac);
 #else
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {native_wifi_logf(3, "wifi: network classes: no module handle"); return;}

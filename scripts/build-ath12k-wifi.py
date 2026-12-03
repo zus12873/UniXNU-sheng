@@ -50,7 +50,7 @@ for line in (module / 'tools/sources.txt').read_text().splitlines():
         src = module / name
     obj = out / (('w7_' if '/wifi7/' in str(src) else tree + '_' if tree else '') + src.stem + '.o')
     extra = trees.get(tree, trees['ath12k'] if name.startswith('src/') else [])
-    if name.startswith('src/nw_cfg80211_'): extra = trees['cfg80211']
+    if name.startswith('src/nw_cfg80211_') or name == 'src/nw_awdl_bridge.c': extra = trees['cfg80211']
     if name == 'src/nw_fils.c': extra = trees['mac80211']
     if name == 'src/nw_crypto_mac80211.c': extra = trees['crypto'] + trees['mac80211']
     if tree == 'crypto' and name == 'aes-siv.c':
@@ -92,6 +92,8 @@ keep = {'_nw_wifi_start', '_nw_wifi_step', '_nw_wifi_stop', '_nw_wifi_stats', '_
         '_nw_wifi_irq_mode', '_nw_wifi_irq_pending', '_nw_wifi_wait_ms', '_nw_wifi_poll'}
 keep.update({'_nw_wifi_control_transport_set', '_nw_wifi_control_attach', '_nw_wifi_control_detach',
              '_nw_wifi_control_receive', '_nw_wifi_control_writable', '_nw_wifi_control_stats_get'})
+keep.update({'_nw_wifi_awdl_set_events', '_nw_wifi_awdl_configure', '_nw_wifi_awdl_tx',
+             '_nw_wifi_awdl_status_get', '_nw_wifi_awdl_set_chanseq', '_nw_wifi_awdl_sleep_quiesce'})
 keep.add('_nw_wifi_set_platform')
 objs = [o for _, o, _ in jobs]
 names = set()

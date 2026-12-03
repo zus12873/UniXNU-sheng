@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// macOS software AWDL (awdl0) kernel glue: attaches to ShengEthernet's awdl0
+// controller, bridges Apple80211 AWDL IOCTLs & BSD mbuf TX/RX to Ath12kWifi's
+// nw_wifi_awdl_* ABI, propagates ch 6 BT coexistence to QcaBluetooth, and
+// guarantees synchronous (<50 ms) sleep quiesce on kIOMessageSystemWillSleep
+// and kPower(0).
+#include "WifiAwdl.h"
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/IOService.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/kern_event.h>
+#include <sys/kpi_mbuf.h>
+#include <sys/systm.h>
+#include <net/kpi_interface.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "nw_abi.h"
+#include "WifiAwdlCore.h"
+
+#define SHENG_AWDL_SIOCSA80211 0x802869c8UL
+#define SHENG_AWDL_SIOCGA80211 0xc02869c9UL
+
+extern "C" bool sheng_ethernet_awdl_attach(int (*output)(mbuf_t), int (*request)(unsigned long, void *),
+                                           int (*kernelRequest)(unsigned long, void *, void *, uint32_t));
+extern "C" void sheng_ethernet_awdl_link(bool up);
+extern "C" ifnet_t sheng_ethernet_awdl_ifnet(void);
+extern "C" bool sheng_ethernet_awdl_mac(uint8_t out[6]);
+extern "C" void native_wifi_logf(int level, const char *fmt, ...);
+extern "C" void sheng_wifi_wake(void);
+extern "C" int sheng_awdl_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
+extern "C" void sheng_bt_set_awdl_coex(int active) __attribute__((weak_import));
+
+namespace {
+
+struct apple80211req_awdl {
+  char req_if_name[16];
+  int32_t req_type;
+  int32_t req_val;
+  uint32_t req_len;
+  uint32_t req_kernel;
+  user_addr_t req_data;
+};
+static_assert(sizeof(apple80211req_awdl) == 40 && __builtin_offsetof(apple80211req_awdl, req_data) == 32,
+              "apple80211req layout");
+
+IOLock *gAwdlLock;
+bool gAwdlStarted;
+sheng_awdl_ioctl_state gAwdlState;
+uint32_t gAwdlLogged[256 / 32];
+uint32_t gAwdlTxCount, gAwdlTxDrop, gAwdlRxCount, gAwdlRxDrop;
+
+void awdlLog(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+void awdlLog(int level, const char *fmt, ...) {
+  char line[160];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  native_wifi_logf(level, "%s", line);
+}
+
+void postAwdlEvent(void *, uint32_t code, const void *payload, size_t length) {
+  char name[16] = "awdl0";
+  struct kev_msg msg;
+  memset(&msg, 0, sizeof msg);
+  msg.vendor_code = KEV_VENDOR_APPLE;
+  msg.kev_class = 6;
+  msg.kev_subclass = 1;
+  msg.event_code = code;
+  msg.dv[0].data_length = sizeof name;
+  msg.dv[0].data_ptr = name;
+  if (payload && length > 0) {
+    msg.dv[1].data_length = static_cast<uint32_t>(length);
+    msg.dv[1].data_ptr = const_cast<void *>(payload);
+  }
+  const int error = sheng_awdl_kev_post(&msg);
+  if (error) awdlLog(4, "wifi-awdl: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
+}
+
+int opsConfigure(void *, int enable, uint32_t oper_mode, const uint8_t *mac) {
+  return nw_wifi_awdl_configure(enable, oper_mode, mac);
+}
+int opsSetChanseq(void *, const uint16_t *freqs, size_t count) {
+  return nw_wifi_awdl_set_chanseq(freqs, count);
+}
+void opsStatusGet(void *, struct nw_wifi_awdl_status *out) {
+  nw_wifi_awdl_status_get(out);
+}
+void opsCountryGet(void *, char cc[3]) {
+  nw_wifi_country_get(cc);
+}
+void opsSleepQuiesce(void *) {
+  nw_wifi_awdl_sleep_quiesce();
+}
+void opsSetLink(void *, int up) {
+  sheng_ethernet_awdl_link(up != 0);
+}
+void opsWakeWorker(void *) {
+  sheng_wifi_wake();
+}
+
+const sheng_awdl_ops kAwdlOps = {
+  nullptr,
+  opsConfigure,
+  opsSetChanseq,
+  opsStatusGet,
+  opsCountryGet,
+  opsSleepQuiesce,
+  postAwdlEvent,
+  opsSetLink,
+  opsWakeWorker,
+};
+
+const sheng_awdl_errnos kAwdlErrnos = { EINVAL, EOPNOTSUPP };
+
+void onAwdlRx(const uint8_t *eth, size_t len) {
+  if (!eth || len < 14 || len > 1514) { gAwdlRxDrop++; return; }
+  ifnet_t ifp = sheng_ethernet_awdl_ifnet();
+  if (!ifp) { gAwdlRxDrop++; return; }
+
+  constexpr size_t kAlign = 2;
+  mbuf_t m = nullptr;
+  if (mbuf_allocpacket(MBUF_DONTWAIT, len + kAlign, nullptr, &m) != 0 || !m) {
+    gAwdlRxDrop++;
+    return;
+  }
+  if (mbuf_next(m) != nullptr || mbuf_maxlen(m) < len + kAlign) {
+    mbuf_freem(m);
+    gAwdlRxDrop++;
+    return;
+  }
+  mbuf_setdata(m, static_cast<uint8_t *>(mbuf_datastart(m)) + kAlign, len);
+  memcpy(mbuf_data(m), eth, len);
+  mbuf_pkthdr_setlen(m, len);
+  mbuf_pkthdr_setrcvif(m, ifp);
+  mbuf_pkthdr_setheader(m, mbuf_data(m));
+  mbuf_adj(m, 14);
+  if (ifnet_input(ifp, m, nullptr) != 0) {
+    gAwdlRxDrop++;
+    return;
+  }
+  gAwdlRxCount++;
+}
+
+void onAwdlStateChanged(const struct nw_wifi_awdl_status *status) {
+  if (!status) return;
+  uint32_t ev = status->enabled ? (status->is_master ? 2u : 1u) : 0u;
+  postAwdlEvent(nullptr, SHENG_A80211_EV_AWDL_SYNC_STATE, &ev, sizeof ev);
+}
+
+void onAwdlBtCoexChanged(int ch6_active) {
+  if (sheng_bt_set_awdl_coex) sheng_bt_set_awdl_coex(ch6_active);
+}
+
+const struct nw_wifi_awdl_events kAwdlDriverEvents = {
+  onAwdlRx,
+  onAwdlStateChanged,
+  onAwdlBtCoexChanged,
+};
+
+int awdlOutput(mbuf_t m) {
+  if (!m) return EINVAL;
+  const size_t len = mbuf_pkthdr_len(m);
+  ifnet_t ifp = sheng_ethernet_awdl_ifnet();
+  int err = EINVAL;
+  if (len >= 14 && len <= 1514) {
+    uint8_t *flat = static_cast<uint8_t *>(IOMallocData(len));
+    if (!flat) {
+      err = ENOMEM;
+    } else {
+      if (mbuf_copydata(m, 0, len, flat) == 0) {
+        int rc = nw_wifi_awdl_tx(flat, len);
+        if (rc == 0) {
+          gAwdlTxCount++;
+          if (ifp) ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(len), 0);
+          sheng_wifi_wake();
+          err = 0;
+        } else {
+          err = (rc == -22) ? EINVAL : ENOBUFS;
+        }
+      }
+      IOFreeData(flat, len);
+    }
+  }
+  mbuf_freem(m);
+  if (err != 0) {
+    gAwdlTxDrop++;
+    if (ifp) ifnet_stat_increment_out(ifp, 0, 0, 1);
+  }
+  return err;
+}
+
+int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelBuf, uint32_t kernelLen) {
+  if (!rq || (cmd != SHENG_AWDL_SIOCSA80211 && cmd != SHENG_AWDL_SIOCGA80211)) return EINVAL;
+  const bool isSet = (cmd == SHENG_AWDL_SIOCSA80211);
+  constexpr uint32_t kMaxBuf = 0x3c00;
+
+  uint8_t *scratch = nullptr;
+  uint8_t *buf = nullptr;
+  uint32_t cap = 0;
+  uint32_t reqLen = kernelBuf ? kernelLen : rq->req_len;
+  if (reqLen > kMaxBuf) reqLen = kMaxBuf;
+
+  if (kernelBuf) {
+    buf = static_cast<uint8_t *>(kernelBuf);
+    cap = reqLen;
+  } else if (rq->req_data && reqLen > 0) {
+    scratch = static_cast<uint8_t *>(IOMallocData(reqLen));
+    if (!scratch) return ENOMEM;
+    if (isSet) {
+      if (copyin(rq->req_data, scratch, reqLen) != 0) {
+        IOFreeData(scratch, reqLen);
+        return EFAULT;
+      }
+    } else {
+      memset(scratch, 0, reqLen);
+    }
+    buf = scratch;
+    cap = reqLen;
+  }
+
+  int32_t reqVal = rq->req_val;
+  uint32_t outLen = reqLen;
+  int rc = 0;
+
+  IOLockLock(gAwdlLock);
+  rc = sheng_awdl_handle_ioctl(&gAwdlState, &kAwdlOps, &kAwdlErrnos,
+                               isSet ? 1 : 0, rq->req_type, &reqVal, &outLen, buf, cap);
+  IOLockUnlock(gAwdlLock);
+
+  if (rc == 0 && !isSet) {
+    rq->req_val = reqVal;
+    rq->req_len = outLen;
+    if (scratch && rq->req_data && outLen > 0) {
+      uint32_t n = outLen < cap ? outLen : cap;
+      if (copyout(scratch, rq->req_data, n) != 0) rc = EFAULT;
+    }
+  }
+
+  if (scratch) IOFreeData(scratch, cap);
+
+  const int type = rq->req_type;
+  const bool first = type >= 0 && type < 256 && !(gAwdlLogged[type / 32] & (1u << (type % 32)));
+  if (type >= 0 && type < 256) gAwdlLogged[type / 32] |= 1u << (type % 32);
+  if (first || (rc != 0 && rc != EOPNOTSUPP)) {
+    awdlLog(6, "wifi-awdl: %s type %d %s len %u -> %d (out %u val %d)",
+            kernelBuf ? "uc" : "ioctl", type, isSet ? "set" : "get", reqLen, rc, rq->req_len, rq->req_val);
+  }
+  return rc;
+}
+
+int awdlIoctlRequest(unsigned long cmd, void *data) {
+  return dispatchAwdlRequest(cmd, static_cast<apple80211req_awdl *>(data), nullptr, 0);
+}
+
+int awdlKernelRequest(unsigned long cmd, void *rq, void *data, uint32_t length) {
+  return dispatchAwdlRequest(cmd, static_cast<apple80211req_awdl *>(rq), data, length);
+}
+
+IOReturn awdlSleepInterest(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
+  if (!gAwdlStarted || !gAwdlLock) return kIOReturnSuccess;
+  if (message == kIOMessageSystemWillSleep) {
+    sheng_wifi_awdl_sleep_quiesce();
+  } else if (message == kIOMessageSystemHasPoweredOn || message == kIOMessageSystemWillNotSleep) {
+    IOLockLock(gAwdlLock);
+    sheng_awdl_handle_wake(&gAwdlState, &kAwdlOps);
+    IOLockUnlock(gAwdlLock);
+  }
+  return kIOReturnSuccess;
+}
+
+}  // namespace
+
+extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {
+  if (!gAwdlStarted || !gAwdlLock) return;
+  IOLockLock(gAwdlLock);
+  sheng_awdl_handle_sleep(&gAwdlState, &kAwdlOps);
+  IOLockUnlock(gAwdlLock);
+  awdlLog(6, "wifi-awdl: synchronous sleep quiesce complete");
+}
+
+extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("awdl", &enabled, sizeof enabled) || enabled != 1) return;
+  if (gAwdlStarted || !primary_mac) return;
+
+  gAwdlLock = IOLockAlloc();
+  if (!gAwdlLock) {
+    awdlLog(3, "wifi-awdl: lock allocation failed");
+    return;
+  }
+  sheng_awdl_state_init(&gAwdlState, primary_mac);
+  uint8_t ethMac[6];
+  if (sheng_ethernet_awdl_mac(ethMac)) {
+    memcpy(gAwdlState.mac, ethMac, 6);
+  }
+
+  nw_wifi_awdl_set_events(&kAwdlDriverEvents);
+  if (!sheng_ethernet_awdl_attach(awdlOutput, awdlIoctlRequest, awdlKernelRequest)) {
+    awdlLog(4, "wifi-awdl: awdl0 ShengEthernet controller not ready");
+    return;
+  }
+  gAwdlStarted = true;
+  if (IOService::getPMRootDomain()) {
+    (void)registerSleepWakeInterest(awdlSleepInterest, nullptr, nullptr);
+  }
+  uint32_t avail = 1u;
+  postAwdlEvent(nullptr, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof avail);
+  awdlLog(6, "wifi-awdl: started awdl0 mac=%02x:%02x:%02x:%02x:%02x:%02x",
+          gAwdlState.mac[0], gAwdlState.mac[1], gAwdlState.mac[2],
+          gAwdlState.mac[3], gAwdlState.mac[4], gAwdlState.mac[5]);
+}
+
+#else
+
+extern "C" void sheng_wifi_awdl_start(const uint8_t *) {}
+extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {}
+
+#endif

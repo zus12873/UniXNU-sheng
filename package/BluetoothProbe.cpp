@@ -63,6 +63,7 @@ struct Bluetooth {
     struct qbt *core;
     uint64_t rx_sequence;
     uint32_t pending,rx_wake,power_request,started;
+    uint32_t awdl_coex_want,awdl_coex_applied;
     unsigned log,baud;
     uint8_t address[6];
     bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback;
@@ -467,6 +468,8 @@ void worker(void *,wait_result_t) {
         if(bt.powered) {
             pump(nullptr);bool active=qbt_transport_active();
             if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}
+            uint32_t wantCoex=__atomic_load_n(&bt.awdl_coex_want,__ATOMIC_ACQUIRE);
+            if(wantCoex!=bt.awdl_coex_applied){bt.awdl_coex_applied=wantCoex;qbt_set_wifi_coex(bt.core,wantCoex!=0);}
             uint8_t tx[2048];size_t room=qbt_transmit_capacity(bt.core);
             if(room>sizeof(tx))room=sizeof(tx);
             if(room){uint32_t n=qbt_transport_tx_take(tx,(uint32_t)room);if(n && qbt_transmit(bt.core,tx,n))e=-EIO;}
@@ -513,6 +516,10 @@ void worker(void *,wait_result_t) {
 }
 extern "C" size_t sheng_bluetooth_hci_dump(char *out, size_t capacity, uint64_t *cursor) {
     return bt_hci_dump(__atomic_load_n(&hci_trace, __ATOMIC_ACQUIRE), out, capacity, cursor);
+}
+extern "C" void sheng_bt_set_awdl_coex(int active) {
+    __atomic_store_n(&bt.awdl_coex_want, active ? 1u : 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) wake(nullptr);
 }
 struct proc;
 extern "C" {

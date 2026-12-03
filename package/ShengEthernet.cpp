@@ -48,6 +48,10 @@ static int (*volatile gWifiOutput)(mbuf_t);
 static int (*volatile gWifiRequest)(unsigned long, void *);
 static int (*volatile gWifiKernelRequest)(unsigned long, void *, void *, uint32_t);
 static volatile bool gWifiLink;
+static int (*volatile gAwdlOutput)(mbuf_t);
+static int (*volatile gAwdlRequest)(unsigned long, void *);
+static int (*volatile gAwdlKernelRequest)(unsigned long, void *, void *, uint32_t);
+static volatile bool gAwdlLink;
 
 #define SHENG_SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SHENG_SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -89,7 +93,9 @@ class ShengWifiUserClient : public IOUserClient {
     OSDeclareDefaultStructors(ShengWifiUserClient)
     enum { kInputSize = 0x3c30, kRequestAt = 0x3c08, kDataAt = 8, kDataMax = 0x3c00 };
     bool administrator = false;
+    bool isAwdl = false;
 public:
+    void setIsAwdl(bool value) { isAwdl = value; }
     bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override {
         if (!IOUserClient::initWithTask(owningTask, securityID, type)) return false;
         administrator = clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
@@ -103,7 +109,7 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn request(IOExternalMethodArguments *args) {
-        int (*handler)(unsigned long, void *, void *, uint32_t) = gWifiKernelRequest;
+        int (*handler)(unsigned long, void *, void *, uint32_t) = isAwdl ? gAwdlKernelRequest : gWifiKernelRequest;
         if (!handler) return ENXIO;
         uint8_t *input = static_cast<uint8_t *>(IOMallocData(kInputSize));
         if (!input) return kIOReturnNoMemory;
@@ -175,11 +181,13 @@ OSDefineMetaClassAndStructors(ShengWifiUserClient, IOUserClient)
 class ShengWifiInterface : public IOEthernetInterface {
     OSDeclareDefaultStructors(ShengWifiInterface)
 public:
+    bool isAwdl = false;
+    const char *getNamePrefix() const override { return isAwdl ? "awdl" : "en"; }
     // The interface's ioctls arrive here (IONetworkInterface's if_ioctl: arg0 the ifnet, arg1 the request). Before the module
     // attached there is no radio to ask: ENXIO, as for a device that is not there.
     SInt32 performCommand(IONetworkController *controller, unsigned long cmd, void *arg0, void *arg1) override {
         if (cmd == SHENG_SIOCSA80211 || cmd == SHENG_SIOCGA80211) {
-            int (*request)(unsigned long, void *) = gWifiRequest;
+            int (*request)(unsigned long, void *) = isAwdl ? gAwdlRequest : gWifiRequest;
             return request && arg1 ? request(cmd, arg1) : ENXIO;
         }
         return IOEthernetInterface::performCommand(controller, cmd, arg0, arg1);
@@ -187,9 +195,10 @@ public:
     // Type 0 is the wireless framework's connection; the family's own types stay the family's.
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override {
         if (type != 0) return IOEthernetInterface::newUserClient(owningTask, securityID, type, handler);
-        if (!gWifiKernelRequest) return kIOReturnNotReady;
+        if (!(isAwdl ? gAwdlKernelRequest : gWifiKernelRequest)) return kIOReturnNotReady;
         ShengWifiUserClient *client = OSTypeAlloc(ShengWifiUserClient);
         if (!client || !client->initWithTask(owningTask, securityID, type)) { OSSafeReleaseNULL(client); return kIOReturnNoMemory; }
+        client->setIsAwdl(isAwdl);
         if (!client->attach(this)) { client->release(); return kIOReturnError; }
         if (!client->start(this)) { client->detach(this); client->release(); return kIOReturnError; }
         *handler = client;
@@ -218,6 +227,7 @@ class ShengEthernet : public IOEthernetController {
     const IONetworkMedium *medium = nullptr;
     uint8_t address[6] = {};
 public:
+    bool isAwdl = false;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     // The family's start waits for IOBSD unless the controller says not to; that wait needs IOResources matched, which it is not while
@@ -225,7 +235,10 @@ public:
     UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
     IONetworkInterface *createInterface() override {
         ShengWifiInterface *made = OSTypeAlloc(ShengWifiInterface);
-        if (made && !made->init(this)) OSSafeReleaseNULL(made);
+        if (made) {
+            made->isAwdl = isAwdl;
+            if (!made->init(this)) OSSafeReleaseNULL(made);
+        }
         return made;
     }
     IOReturn getHardwareAddress(IOEthernetAddress *out) override {
@@ -235,7 +248,7 @@ public:
     }
     IOReturn enable(IONetworkInterface *) override {
         enabled = true;
-        link(!gWifiOutput || gWifiLink);
+        link(isAwdl ? (gAwdlOutput && gAwdlLink) : (!gWifiOutput || gWifiLink));
         return kIOReturnSuccess;
     }
     IOReturn disable(IONetworkInterface *) override {
@@ -246,7 +259,12 @@ public:
 #endif
     // The WiFi module consumes every frame and reports whether its queue accepted it.
     UInt32 outputPacket(mbuf_t packet, void *) override {
-        if (int (*output)(mbuf_t) = gWifiOutput) return output(packet) == 0 ? kIOReturnOutputSuccess : kIOReturnOutputDropped;
+#ifndef SHENG_WIFI_TX_HOST_TEST
+        int (*output)(mbuf_t) = isAwdl ? gAwdlOutput : gWifiOutput;
+#else
+        int (*output)(mbuf_t) = gWifiOutput;
+#endif
+        if (output) return output(packet) == 0 ? kIOReturnOutputSuccess : kIOReturnOutputDropped;
         freePacket(packet);
         return kIOReturnOutputDropped;
     }
@@ -256,6 +274,7 @@ public:
         else setLinkStatus(kIONetworkLinkValid, nullptr);
     }
     ifnet_t bsdIfnet() const {return interface ? interface->getIfnet() : nullptr;}
+    void copyAddress(uint8_t out[6]) const { memcpy(out, address, sizeof address); }
     bool enabled = false;
     IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
     IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }
@@ -264,11 +283,16 @@ public:
 
 OSDefineMetaClassAndStructors(ShengEthernet, IOEthernetController)
 
-static ShengEthernet *volatile gController;   // the started controller (never stopped)
+static ShengEthernet *volatile gController;      // the started en0 controller (never stopped)
+static ShengEthernet *volatile gAwdlController;  // optional awdl0 controller (boot-arg awdl=1)
 
 bool ShengEthernet::start(IOService *provider)
 {
     if (!radioAddress(address) || !IOEthernetController::start(provider)) return false;
+    if (isAwdl) {
+        // Matches Ath12kWifi nw_p2p_derive_mac(primary, 1) and WifiAwdlCore.h sheng_awdl_derive_mac().
+        address[0] = static_cast<uint8_t>(((address[0] ^ 0x04u) & 0xfcu) | 0x02u);
+    }
     OSDictionary *media = OSDictionary::withCapacity(1);
     // An IEEE 802.11 medium, as the interface's SIOCGIFMEDIA answer (the family answers from this dictionary).
     IONetworkMedium *auto1g = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), 1000ULL * 1000 * 1000);
@@ -280,9 +304,15 @@ bool ShengEthernet::start(IOService *provider)
     setProperty("IOBuiltin", true);
     setProperty("IOClassNameOverride", "IO80211Controller");
     if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false)) return false;
-    interface->setProperty("IO80211InterfaceRole", "Infrastructure");
-    // The daemons whose profiles allow the original Wi-Fi user client and that open this one.
-    interface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd");
+    if (isAwdl) {
+        interface->setProperty("IOClassNameOverride", "IO80211P2PInterface");
+        interface->setProperty("IO80211InterfaceRole", "AWDL");
+        interface->setProperty("IO80211VirtualInterfaceRole", "AWDL");
+    } else {
+        interface->setProperty("IO80211InterfaceRole", "Infrastructure");
+    }
+    // The daemons whose profiles allow the original Wi-Fi/P2P user clients and that open this one.
+    interface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd,wifip2pd,rapportd");
     interface->registerService();
     return true;
 }
@@ -314,6 +344,22 @@ void worker(void *, wait_result_t)
     if (sheng_ethernet_state != 1) {
         if (attached) controller->detach(parent);
         IOLog("ShengEthernet: not started (%d)\n", sheng_ethernet_state);
+    } else {
+        unsigned awdl = 0;
+        if (PE_parse_boot_argn("awdl", &awdl, sizeof awdl) && awdl == 1) {
+            ShengEthernet *awdlCtrl = OSTypeAlloc(ShengEthernet);
+            bool awdlAttached = false;
+            if (awdlCtrl) awdlCtrl->isAwdl = true;
+            if (awdlCtrl && awdlCtrl->init(nullptr) && (awdlAttached = awdlCtrl->attach(parent)) && awdlCtrl->start(parent)) {
+                awdlCtrl->registerService();
+                awdlCtrl->retain();
+                gAwdlController = awdlCtrl;
+            } else {
+                if (awdlAttached) awdlCtrl->detach(parent);
+                IOLog("ShengEthernet: awdl0 controller not started\n");
+            }
+            OSSafeReleaseNULL(awdlCtrl);
+        }
     }
     OSSafeReleaseNULL(controller);
     thread_terminate(current_thread());
@@ -347,6 +393,37 @@ extern "C" ifnet_t sheng_ethernet_ifnet(void)
 {
     ShengEthernet *controller = gController;
     return controller ? controller->bsdIfnet() : nullptr;
+}
+// Software AWDL (WifiAwdl.cpp, macOS, boot-arg awdl=1): attaches awdl0 TX/IOCTL callbacks and link state.
+extern "C" bool sheng_ethernet_awdl_attach(int (*output)(mbuf_t), int (*request)(unsigned long, void *),
+                                           int (*kernelRequest)(unsigned long, void *, void *, uint32_t))
+{
+    ShengEthernet *controller = gAwdlController;
+    if (!controller || !output) return false;
+    gAwdlLink = false;
+    gAwdlRequest = request;
+    gAwdlKernelRequest = kernelRequest;
+    gAwdlOutput = output;
+    if (controller->enabled) controller->link(false);
+    return true;
+}
+extern "C" void sheng_ethernet_awdl_link(bool up)
+{
+    gAwdlLink = up;
+    ShengEthernet *controller = gAwdlController;
+    if (controller && controller->enabled) controller->link(up);
+}
+extern "C" ifnet_t sheng_ethernet_awdl_ifnet(void)
+{
+    ShengEthernet *controller = gAwdlController;
+    return controller ? controller->bsdIfnet() : nullptr;
+}
+extern "C" bool sheng_ethernet_awdl_mac(uint8_t out[6])
+{
+    ShengEthernet *controller = gAwdlController;
+    if (!controller || !out) return false;
+    controller->copyAddress(out);
+    return true;
 }
 
 // The board entry (LegacyDisplayProbe.cpp's late probes), macOS only: ethernet=1.
