@@ -356,6 +356,13 @@ bool setupBus() {
         wr32(se, GENI_CLK_CFG, divider << 4 | 1u);
         wr32(se, GENI_SCL_COUNTERS, counters);
     } else if (!(rd32(se, GENI_CLK_CFG) & 1u) || !rd32(se, GENI_SCL_COUNTERS)) return fail(3, 0x300);
+    // Abort any stale transfer left active on the GENI I2C engine across a warm reboot.
+    wr32(se, GENI_M_IRQ_EN, 0);
+    wr32(se, GENI_TX_WATERMARK, 0);
+    if (rd32(se, 0x40) & 1u) {
+        wr32(se, GENI_M_CMD_CTRL, GENI_CMD_CTRL_ABORT);
+        for (unsigned i = 0; i < 20 && (rd32(se, 0x40) & 1u); ++i) IOSleep(1);
+    }
     const GeniIo io = {ioRd, ioWr, reinterpret_cast<void *>(se)};
     uint32_t config = 0;
     if (geni_i2c_prepare(&kb->bus, &io, WN8030_ADDRESS, &config)) return fail(3, (int32_t)config);
@@ -386,10 +393,10 @@ bool setupInterrupts() {
     return true;
 }
 
-bool powerOn() {
+bool powerOn(uint32_t resetMs = 10) {
     setOutput(PinSleep, false);
     setOutput(PinReset, false);
-    IOSleep(10);                       // supplies settle with the controller in reset
+    IOSleep(resetMs);                  // supplies settle with the controller in reset
     setOutput(PinReset, true);
     IOSleep(20);                       // the boot ROM starts
     setOutput(PinSleep, true);
@@ -796,13 +803,9 @@ bool handleFrame() {
     return true;
 }
 
-// Recover only from communication errors, never from a quiet keyboard. Reset releases the bus; the GENI engine must be idle before
-// its FIFO state is prepared again. Interrupt registrations and the existing HID device survive a controller reload.
-bool recoverController() {
+// Abort any stuck GENI engine transfer and prepare the I2C FIFO state again.
+bool resetBusEngine() {
     Keyboard *kb = gKb;
-    releaseInputs();
-    setOutput(PinSleep, false);
-    setOutput(PinReset, false);
     IOInterruptState state = IOSimpleLockLockDisableInterrupt(kb->busLock);
     wr32(kb->se.va, GENI_M_IRQ_EN, 0);
     wr32(kb->se.va, GENI_TX_WATERMARK, 0);
@@ -815,7 +818,16 @@ bool recoverController() {
     state = IOSimpleLockLockDisableInterrupt(kb->busLock);
     const int prepared = geni_i2c_prepare(&kb->bus, &io, WN8030_ADDRESS, &config);
     IOSimpleLockUnlockEnableInterrupt(kb->busLock, state);
-    if (prepared || !powerOn() || !loadImage()) return false;
+    return prepared == 0;
+}
+
+// Recover only from communication errors, never from a quiet keyboard. Reset releases the bus; the GENI engine must be idle before
+// its FIFO state is prepared again. Interrupt registrations and the existing HID device survive a controller reload.
+bool recoverController() {
+    releaseInputs();
+    setOutput(PinSleep, false);
+    setOutput(PinReset, false);
+    if (!resetBusEngine() || !powerOn(50) || !loadImage()) return false;
     stage(7);
     return true;
 }
@@ -905,23 +917,56 @@ void keyboardThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "keyboard");
     Keyboard *kb = gKb;
     stage(1);
-    if (!setupPins()) return;
+    if (!setupPins()) { IOLog("sheng keyboard: init failed at stage %d (detail %d)\n", native_keyboard_stats[0], native_keyboard_stats[1]); return; }
     stage(2);
-    if (!setupRails()) return;
+    if (!setupRails()) { IOLog("sheng keyboard: init failed at stage %d (detail %d)\n", native_keyboard_stats[0], native_keyboard_stats[1]); return; }
     stage(3);
-    if (!setupClocks() || !setupBus()) return;
+    if (!setupClocks() || !setupBus()) { IOLog("sheng keyboard: init failed at stage %d (detail %d)\n", native_keyboard_stats[0], native_keyboard_stats[1]); return; }
     stage(4);
-    if (!setupInterrupts()) return;
+    if (!setupInterrupts()) { IOLog("sheng keyboard: init failed at stage %d (detail %d)\n", native_keyboard_stats[0], native_keyboard_stats[1]); return; }
     // The hall state before the cover can attach.
     kb->lid = !level(PinLid);
     kb->tablet = !level(PinTablet);
     kb->inputEnabled = !kb->lid && !kb->tablet;
     native_keyboard_stats[9] = (kb->lid ? 1 : 0) | (kb->tablet ? 2 : 0);
     native_keyboard_stats[10] = kb->inputEnabled;
-    stage(5);
-    if (!powerOn()) return;
-    stage(6);
-    if (!loadImage()) return;
+    bool ready = false;
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        if (attempt > 0) {
+            setOutput(PinSleep, false);
+            setOutput(PinReset, false);
+            IOSleep(100u * attempt);
+            if (!resetBusEngine()) {
+                IOLog("sheng keyboard: boot retry %u bus reset failed (i2c failures %d, last i2c error 0x%x)\n",
+                      attempt, native_keyboard_stats[11], native_keyboard_stats[13]);
+                continue;
+            }
+        }
+        stage(5);
+        if (!powerOn(attempt == 0 ? 10u : 50u)) {
+            IOLog("sheng keyboard: boot attempt %u failed at stage %d (detail %d, rom 0x%x, i2c failures %d, last i2c error 0x%x)\n",
+                  attempt + 1u, native_keyboard_stats[0], native_keyboard_stats[1], native_keyboard_stats[3],
+                  native_keyboard_stats[11], native_keyboard_stats[13]);
+            continue;
+        }
+        stage(6);
+        if (!loadImage()) {
+            IOLog("sheng keyboard: boot attempt %u failed at stage %d (detail %d, rom 0x%x, i2c failures %d, last i2c error 0x%x)\n",
+                  attempt + 1u, native_keyboard_stats[0], native_keyboard_stats[1], native_keyboard_stats[3],
+                  native_keyboard_stats[11], native_keyboard_stats[13]);
+            continue;
+        }
+        if (attempt > 0)
+            IOLog("sheng keyboard: boot succeeded on attempt %u (rom 0x%x, load %d ms)\n",
+                  attempt + 1u, native_keyboard_stats[3], native_keyboard_stats[4]);
+        ready = true;
+        break;
+    }
+    if (!ready) {
+        IOLog("sheng keyboard: init gave up after 4 attempts (stage %d, detail %d, i2c failures %d, last i2c error 0x%x)\n",
+              native_keyboard_stats[0], native_keyboard_stats[1], native_keyboard_stats[11], native_keyboard_stats[13]);
+        return;
+    }
     sheng_keyboard_cover_output_sink(ledRequest, nullptr);
     stage(7);
     publishLid(kb->lid, kb->lid);   // the state read at stage 4; serve() reads the sensor again within kHallPollMs
