@@ -276,8 +276,15 @@ ramdisk_max_bytes = 199229440
 # fat offset 0x688000, vm 0x10004b388, fat file offset 0x6d3388) scans only @"/" plus external installableVolumes, returning 0
 # Mac App Store apps and reverting App Store buttons from "Open" to "Download" right after install. Redirect that literal load
 # from @"/" (0x1005937e0) to the binary's existing @"/System/Volumes/Data" cfstring (0x1005a3ce0).
+# Built-in display cloning during AirPlay Screen Mirroring: QuartzCore's IOMFBDisplay::clone_update (26C5035r,
+# dyld_shared_cache_arm64e.03 file offset 0x5dfde50, vm 0x18e1fde50) already sets flags |= 0x800 when
+# CA::ScalerUtil::get_io_service() == 0 (no AppleM2Scaler hardware) to fall back to MetalContext::copy_surface(),
+# but immediately executes `orr w3, w22, w8, lsl #12` with w8 = CADeviceIsVirtualized(). That sets bit 0x1000
+# (in 0xb000), forcing can_use_gpu = 0 in IOMFBDisplay::copy_surface() and failing every cloned frame with
+# "failed to copy main layer" (freezing the tablet screen). Replace with `mov w3, w22` so Metal GPU cloning runs.
 "text_fixups" = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+  "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
   "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
 ]
 
