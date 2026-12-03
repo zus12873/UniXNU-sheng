@@ -10,14 +10,23 @@
 enum {
     SHENG_FP_SERIAL_BYTES = 32,     // a Mac's serial-number: the characters, zero padded to 32 bytes
     SHENG_FP_SERIAL_CHARS = 10,
+    SHENG_FP_MLB_BYTES = 32,        // a Mac's mlb-serial-number: 17-char MLB, zero padded to 32 bytes
+    SHENG_FP_MLB_CHARS = 17,
     SHENG_FP_DEVICE_ID_BYTES = 16,  // a Mac's /chosen unique-device-id
     SHENG_FP_PRODUCT_ID_BYTES = 20, // /product product-id: FairPlayIOKit::GetProductID requires exactly 20 bytes
 };
 
-enum sheng_fp_answer { SHENG_FP_NONE = 0, SHENG_FP_SERIAL = 1, SHENG_FP_DEVICE_ID = 2, SHENG_FP_PRODUCT_ID = 3 };
+enum sheng_fp_answer {
+    SHENG_FP_NONE = 0,
+    SHENG_FP_SERIAL = 1,
+    SHENG_FP_DEVICE_ID = 2,
+    SHENG_FP_PRODUCT_ID = 3,
+    SHENG_FP_MLB = 4,
+};
 
 static const char sheng_fp_bundle[] = "com.apple.driver.FairPlayIOKit";
 static const char sheng_fp_serial_label[] = "UniXNU FairPlay serial-number";
+static const char sheng_fp_mlb_label[] = "UniXNU FairPlay mlb-serial-number";
 static const char sheng_fp_device_id_label[] = "UniXNU FairPlay unique-device-id";
 // K114cAP's product id (DeviceTree.k114cap), the product the macOS profile names (Mac17,11). It is a model constant, not a
 // device identity. Only FairPlay gets it: with it in the device tree, MobileGestalt knows the XDR display and Photos turns on
@@ -29,15 +38,22 @@ static const char sheng_fp_serial_alphabet[] = "0123456789ABCDEFGHJKLMNPQRSTUVWX
 
 static inline int sheng_fp_key_wanted(const char *key)
 {
-    return key && (!strcmp(key, "serial-number") || !strcmp(key, "unique-device-id") || !strcmp(key, "product-id"));
+    return key && (!strcmp(key, "serial-number") || !strcmp(key, "mlb-serial-number") ||
+                   !strcmp(key, "unique-device-id") || !strcmp(key, "product-id"));
 }
 
 // When platform-serial=1 (default on macOS), allow core-kernel IOPlatformExpertDevice::configureDefaults() and other root
-// lookups to read the deterministic 10-char randomized serial-number so XNU publishes IOPlatformSerialNumber for apsd/IDS.
+// lookups to read the deterministic 10-char randomized serial-number (and 17-char mlb-serial-number) so XNU publishes
+// IOPlatformSerialNumber and IODeviceTree:/ mlb-serial-number for apsd/IDS NAC validation.
 // unique-device-id and K114cAP's product-id remain strictly FairPlayIOKit-only so MobileGestalt never turns on Photos HDR.
 static inline int sheng_fp_public_serial(const char *key, int entry_is_root, int platform_serial_enabled)
 {
     return platform_serial_enabled != 0 && entry_is_root != 0 && key && !strcmp(key, "serial-number");
+}
+
+static inline int sheng_fp_public_mlb(const char *key, int entry_is_root, int platform_serial_enabled)
+{
+    return platform_serial_enabled != 0 && entry_is_root != 0 && key && !strcmp(key, "mlb-serial-number");
 }
 
 // The answer for a lookup of KEY on an entry (the device-tree root or not) by a caller in the kext BUNDLE (a name buffer of
@@ -59,6 +75,9 @@ static inline enum sheng_fp_answer sheng_fp_answer_for(const char *key, int entr
     if (!strcmp(key, "serial-number")) {
         return entry_is_root ? SHENG_FP_SERIAL : SHENG_FP_NONE;
     }
+    if (!strcmp(key, "mlb-serial-number")) {
+        return entry_is_root ? SHENG_FP_MLB : SHENG_FP_NONE;
+    }
     if (!strcmp(key, "unique-device-id")) {
         return SHENG_FP_DEVICE_ID;
     }
@@ -72,6 +91,14 @@ static inline void sheng_fp_serial_from_digest(const uint8_t digest[32], uint8_t
 {
     memset(out, 0, SHENG_FP_SERIAL_BYTES);
     for (unsigned i = 0; i < SHENG_FP_SERIAL_CHARS; ++i) {
+        out[i] = (uint8_t)sheng_fp_serial_alphabet[digest[i] % (sizeof(sheng_fp_serial_alphabet) - 1)];
+    }
+}
+
+static inline void sheng_fp_mlb_from_digest(const uint8_t digest[32], uint8_t out[SHENG_FP_MLB_BYTES])
+{
+    memset(out, 0, SHENG_FP_MLB_BYTES);
+    for (unsigned i = 0; i < SHENG_FP_MLB_CHARS; ++i) {
         out[i] = (uint8_t)sheng_fp_serial_alphabet[digest[i] % (sizeof(sheng_fp_serial_alphabet) - 1)];
     }
 }

@@ -11,9 +11,11 @@
 // fp-identity=0 turns all answers off; platform-serial=0 restricts serial-number back to FairPlayIOKit only.
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IORegistryEntry.h>
+#include <IOKit/IOService.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/OSKextLibPrivate.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSSymbol.h>
 #include <libkern/crypto/sha2.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
@@ -23,7 +25,7 @@ extern "C" boolean_t preemption_enabled(void);
 
 namespace {
 
-OSData *volatile gAnswer[4];
+OSData *volatile gAnswer[5];
 
 bool enabled()
 {
@@ -82,9 +84,15 @@ OSData *answer(enum sheng_fp_answer kind)
     if (!chipId(&chip)) {
         return nullptr;
     }
-    const bool serial = kind == SHENG_FP_SERIAL;
-    const char *label = serial ? sheng_fp_serial_label : sheng_fp_device_id_label;
-    const size_t labelBytes = (serial ? sizeof sheng_fp_serial_label : sizeof sheng_fp_device_id_label) - 1;
+    const char *label = sheng_fp_device_id_label;
+    size_t labelBytes = sizeof(sheng_fp_device_id_label) - 1;
+    if (kind == SHENG_FP_SERIAL) {
+        label = sheng_fp_serial_label;
+        labelBytes = sizeof(sheng_fp_serial_label) - 1;
+    } else if (kind == SHENG_FP_MLB) {
+        label = sheng_fp_mlb_label;
+        labelBytes = sizeof(sheng_fp_mlb_label) - 1;
+    }
     uint8_t digest[SHA256_DIGEST_LENGTH];
     SHA256_CTX context;
     SHA256_Init(&context);
@@ -93,9 +101,12 @@ OSData *answer(enum sheng_fp_answer kind)
     SHA256_Final(digest, &context);
     uint8_t value[SHENG_FP_SERIAL_BYTES];
     unsigned length = SHENG_FP_DEVICE_ID_BYTES;
-    if (serial) {
+    if (kind == SHENG_FP_SERIAL) {
         sheng_fp_serial_from_digest(digest, value);
         length = SHENG_FP_SERIAL_BYTES;
+    } else if (kind == SHENG_FP_MLB) {
+        sheng_fp_mlb_from_digest(digest, value);
+        length = SHENG_FP_MLB_BYTES;
     } else {
         sheng_fp_device_id_from_digest(digest, value);
     }
@@ -113,6 +124,39 @@ OSData *answer(enum sheng_fp_answer kind)
 
 }  // namespace
 
+// Published once during macOS late board boot (SoftwareAesProbe.cpp) so userspace
+// IORegistryEntryCreateCFProperty(IODeviceTree:/, CFSTR("mlb-serial-number")) and
+// CFSTR("serial-number") observe the same deterministic 32-byte properties as an
+// Apple Silicon Mac. Uses OSSymbol lookup so unixnu_dt_property_fallback (which
+// intercepts getProperty(const char *)) cannot mask an absent registry property.
+// unique-device-id and product-id remain strictly FairPlayIOKit-only.
+extern "C" void sheng_fp_publish_platform_properties(void)
+{
+    if (!enabled() || !platformSerialEnabled()) {
+        return;
+    }
+    IOPlatformExpert *root = IOService::getPlatform();
+    if (!root) {
+        return;
+    }
+    if (const OSSymbol *serialSym = OSSymbol::withCString("serial-number")) {
+        if (!root->getProperty(serialSym)) {
+            if (OSData *serial = answer(SHENG_FP_SERIAL)) {
+                root->setProperty(serialSym, serial);
+            }
+        }
+        serialSym->release();
+    }
+    if (const OSSymbol *mlbSym = OSSymbol::withCString("mlb-serial-number")) {
+        if (!root->getProperty(mlbSym)) {
+            if (OSData *mlb = answer(SHENG_FP_MLB)) {
+                root->setProperty(mlbSym, mlb);
+            }
+        }
+        mlbSym->release();
+    }
+}
+
 extern "C" OSObject *unixnu_dt_property_fallback(const IORegistryEntry *entry, const char *key, const void *caller)
 {
     // Cheapest first: almost every miss is another key.
@@ -121,10 +165,13 @@ extern "C" OSObject *unixnu_dt_property_fallback(const IORegistryEntry *entry, c
     }
     const int isRoot = OSDynamicCast(IOPlatformExpertDevice, entry) != nullptr;
     // IOPlatformExpertDevice::configureDefaults() runs during PE_init_iokit() before interrupts/preemption are enabled.
-    // answer(SHENG_FP_SERIAL) only reads the flattened device tree, hashes with bootstrapped SHA-256 and allocates an OSData
+    // answer(SHENG_FP_SERIAL/SHENG_FP_MLB) only reads the flattened device tree, hashes with bootstrapped SHA-256 and allocates an OSData
     // (same allocator configureDefaults() uses for OSString::withCString); it never takes sKextSummariesLock.
     if (sheng_fp_public_serial(key, isRoot, platformSerialEnabled() ? 1 : 0)) {
         return answer(SHENG_FP_SERIAL);
+    }
+    if (sheng_fp_public_mlb(key, isRoot, platformSerialEnabled() ? 1 : 0)) {
+        return answer(SHENG_FP_MLB);
     }
     // The kext summary lookup takes a mutex, so not where that may not sleep.
     if (!preemption_enabled()) {
