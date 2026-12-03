@@ -19,13 +19,14 @@ using ifnet_t = int *;
 using errno_t = int;
 using UInt32 = unsigned;
 
-static unsigned packets, bytes, errors, wakes, submissions;
+static unsigned packets, bytes, errors, wakes, submissions, bpf_out_taps;
 static int tx_result;
 static mbuf_t queued;
 static void (*queued_release)(void *);
 static uint32_t gTxRefused;
 static int interface_value;
 static ifnet_t gIf = &interface_value;
+enum { DLT_EN10MB = 1 };
 
 static size_t mbuf_pkthdr_len(mbuf_t packet) { return packet->length; }
 static size_t mbuf_len(mbuf_t packet) { return packet->length; }
@@ -39,6 +40,11 @@ static void note_frame(const uint8_t *, size_t, bool) {}
 static void note_packet(mbuf_t, size_t, int (*)(void *, size_t, void *, size_t), bool) {}
 static void log(int, const char *) {}
 static void sheng_wifi_wake() { ++wakes; }
+[[maybe_unused]] static void bpf_tap_out(ifnet_t interface, uint32_t dlt, mbuf_t packet, void *hdr, size_t hlen) {
+    CHECK(interface != nullptr && dlt == DLT_EN10MB && packet != nullptr && hdr == nullptr && hlen == 0);
+    CHECK(packet->length >= 14 && packet->length <= 2000);
+    ++bpf_out_taps;
+}
 static void ifnet_stat_increment_out(ifnet_t interface, uint32_t count, uint32_t length, uint32_t failures) {
     CHECK(interface != nullptr);
     packets += count;
@@ -144,5 +150,13 @@ int main() {
     releases = 0;
     out = controller.outputPacket(make_packet(60, &releases), nullptr);
     CHECK(out == kIOReturnOutputDropped && releases == 1);
-    printf("wifi tx: success, refusal, bounds, darwin errno mapping, and ownership passed\n");
+#if defined(SHENG_WIFI_ETHERNET) && SHENG_WIFI_ETHERNET
+    // On macOS, IONetworkInterface already taps TX via feedPacketOutputTap before ShengEthernet::outputPacket().
+    CHECK(bpf_out_taps == 0);
+    printf("wifi tx (macOS SHENG_WIFI_ETHERNET=1): no duplicate bpf_tap_out, success/refusal/bounds/ownership passed\n");
+#else
+    // On raw ifnet builds (iPadOS), every valid TX with non-null ifp (6 calls above) taps bpf_tap_out once.
+    CHECK(bpf_out_taps == 6);
+    printf("wifi tx (raw ifnet SHENG_WIFI_ETHERNET=0): bpf_tap_out=%u, success/refusal/bounds/ownership passed\n", bpf_out_taps);
+#endif
 }

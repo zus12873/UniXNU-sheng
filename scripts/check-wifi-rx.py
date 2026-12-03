@@ -40,18 +40,26 @@ static uint64_t ticks;
 static uint64_t rx_now() { return gRxProfile ? ++ticks : 0; }
 static unsigned noted, noted_bytes, ordered;
 static unsigned live, input_calls, reported_packets, reported_bytes;
-static unsigned stat_inc_calls, stat_inc_packets, stat_inc_bytes;
+static unsigned stat_inc_calls;
+#if SHENG_WIFI_ETHERNET
+static unsigned stat_inc_packets, stat_inc_bytes;
+#endif
 static bool fail_allocation; static int input_error;
 static std::vector<std::vector<uint8_t>> delivered;
-enum { MBUF_DONTWAIT = 1 };
+static std::vector<std::vector<uint8_t>> tapped;
+enum { MBUF_DONTWAIT = 1, DLT_EN10MB = 1 };
+#ifndef SHENG_WIFI_ETHERNET
 #define SHENG_WIFI_ETHERNET 1
-static int sheng_ethernet_ifnet() { return gIf; }
+#endif
 struct ifnet_stat_increment_param { uint32_t packets_in{}, bytes_in{}; };
+#if SHENG_WIFI_ETHERNET
+static int sheng_ethernet_ifnet() { return gIf; }
 static int ifnet_stat_increment_in(int, uint32_t packets_in, uint32_t bytes_in, uint32_t errors_in) {
   assert(!errors_in);
   stat_inc_calls++; stat_inc_packets += packets_in; stat_inc_bytes += bytes_in;
   return 0;
 }
+#endif
 static void note_frame(const uint8_t *, size_t n, bool) { noted++; noted_bytes += n; }
 static void note_order(const uint8_t *, size_t) { ordered++; }
 static void mbuf_freem(mbuf_t m) {
@@ -83,13 +91,31 @@ static void mbuf_pkthdr_setlen(mbuf_t m, size_t n) { m->packet_length = n; }
 static void mbuf_pkthdr_setrcvif(mbuf_t, int) {}
 static void mbuf_pkthdr_setheader(mbuf_t m, void *p) { m->header = p; }
 static void mbuf_setnextpkt(mbuf_t m, mbuf_t next) { m->nextpkt = next; }
+static void bpf_tap_in(int ifp, uint32_t dlt, mbuf_t m, void *hdr, size_t hlen) {
+  assert(ifp == gIf && ifp != 0 && dlt == DLT_EN10MB && hdr == nullptr && hlen == 0);
+  // Must be tapped before mbuf_adj(m, 14) strips the Ethernet header so BPF sees the full L2 frame.
+  assert(m->header == nullptr && m->packet_length >= 14);
+  std::vector<uint8_t> frame;
+  for (auto p = m; p; p = p->next) {
+    auto data = static_cast<const uint8_t *>(mbuf_data(p));
+    frame.insert(frame.end(), data, data + p->length);
+  }
+  assert(frame.size() == m->packet_length);
+  tapped.push_back(std::move(frame));
+}
 static void mbuf_adj(mbuf_t m, size_t n) {
   m->packet_length -= n;
   for (; m && n; m = m->next) { size_t take = n < m->length ? n : m->length; m->offset += take; m->length -= take; n -= take; }
   assert(!n);
 }
 static int ifnet_input(int, mbuf_t m, const ifnet_stat_increment_param *stats) {
-  input_calls++; reported_packets += stats->packets_in; reported_bytes += stats->bytes_in;
+  input_calls++;
+#if SHENG_WIFI_ETHERNET
+  assert(stats == nullptr);
+#else
+  assert(stats != nullptr);
+  reported_packets += stats->packets_in; reported_bytes += stats->bytes_in;
+#endif
   unsigned packets = 0, bytes = 0;
   while (m) {
     auto next = m->nextpkt;
@@ -102,7 +128,11 @@ static int ifnet_input(int, mbuf_t m, const ifnet_stat_increment_param *stats) {
     assert(frame.size() == m->packet_length + 14); bytes += frame.size(); packets++;
     delivered.push_back(frame); mbuf_freem(m); m = next;
   }
+#if !SHENG_WIFI_ETHERNET
   assert(packets == stats->packets_in && bytes == stats->bytes_in);
+#else
+  reported_packets += packets; reported_bytes += bytes;
+#endif
   return input_error;
 }
 '''
@@ -113,21 +143,35 @@ static std::vector<uint8_t> frame(unsigned size, uint8_t salt) {
 int main() {
   auto a = frame(1500, 0x5a), b = frame(14, 0x99), c = frame(4096, 0x27);
   for (unsigned i = 0; i < 32; i++) on_rx(a.data(), a.size());
-  assert(!input_calls && gRxPendingPackets == 32 && gRxBulkAllocations == 2); flush_rx();
+  assert(!input_calls && gRxPendingPackets == 32 && gRxBulkAllocations == 2 && tapped.size() == 32); flush_rx();
   assert(input_calls == 1 && reported_packets == 32 && gRxFrames == 32 && !live && !gRxSpare && !gRxSpareParked);
+#if SHENG_WIFI_ETHERNET
   assert(stat_inc_calls == 1 && stat_inc_packets == 32 && stat_inc_bytes == 32 * 1500);
+#else
+  assert(stat_inc_calls == 0);
+#endif
   assert(noted == 32 && noted_bytes == 32 * 1500 && ordered == 32 && gRxBatchSizes[5] == 1);
   assert(gRxTime.alloc == 32 && gRxTime.copy == 32 && gRxTime.input == 1);
   for (const auto &packet : delivered) assert(packet == a);
-  delivered.clear();
+  for (const auto &packet : tapped) assert(packet == a);
+  delivered.clear(); tapped.clear();
+  // Verify ARP reply frame (EtherType 0x0806, 42 bytes) reaches BPF tap intact for IPConfiguration router ARP check.
+  std::vector<uint8_t> arp(42, 0);
+  arp[12] = 0x08; arp[13] = 0x06; arp[21] = 0x02;
+  on_rx(arp.data(), arp.size()); flush_rx();
+  assert(tapped.size() == 1 && tapped[0] == arp && delivered.size() == 1 && delivered[0] == arp);
+  age_rx_spares(); age_rx_spares();
+  delivered.clear(); tapped.clear();
   for (unsigned i = 0; i < 64; i++) on_rx(b.data(), b.size());
-  assert(input_calls == 2 && gRxLargestBatch == 64 && gRxBatchSizes[6] == 1 && !live); flush_rx(); assert(input_calls == 2);
+  assert(input_calls == 3 && gRxLargestBatch == 64 && gRxBatchSizes[6] == 1 && !live && tapped.size() == 64); flush_rx(); assert(input_calls == 3);
   for (const auto &packet : delivered) assert(packet == b);
-  delivered.clear(); const unsigned before = noted_bytes; on_rx(c.data(), c.size()); flush_rx();
-  assert(delivered.size() == 1 && delivered[0] == c && gRxLongest == c.size() && !live && gRxBatchSizes[0] == 1);
+  for (const auto &packet : tapped) assert(packet == b);
+  delivered.clear(); tapped.clear(); const unsigned before = noted_bytes; on_rx(c.data(), c.size()); flush_rx();
+  assert(delivered.size() == 1 && delivered[0] == c && tapped.size() == 1 && tapped[0] == c && gRxLongest == c.size() && !live);
   assert(noted_bytes - before == 2046);   // a chained frame is classified by what its first buffer holds
+  tapped.clear();
   fail_allocation = true; on_rx(a.data(), a.size()); fail_allocation = false;
-  assert(gRxNoBuffer == 1 && !gRxHead && !live);
+  assert(gRxNoBuffer == 1 && !gRxHead && !live && tapped.empty());
   // One frame takes one of sixteen spare packets; the other fifteen wait for the next batch instead of being freed.
   const auto bulks = gRxBulkAllocations;
   on_rx(a.data(), a.size());
@@ -148,23 +192,29 @@ int main() {
   for (unsigned i = 0; i < 3; i++) on_rx(a.data(), a.size());
   flush_rx(); assert(gRxErrors == 3 && gRxLastError == EIO && gRxFrames == accepted && live == 13);
   age_rx_spares(); age_rx_spares(); assert(!live);
-  const auto calls = input_calls; on_rx(b.data(), 13); gIf = 0; on_rx(a.data(), a.size()); flush_rx();
-  assert(input_calls == calls && !gRxHead && !live);
+  const auto calls = input_calls; const auto tapped_before_drop = tapped.size();
+  on_rx(b.data(), 13); gIf = 0; on_rx(a.data(), a.size()); flush_rx();
+  assert(input_calls == calls && tapped.size() == tapped_before_drop && !gRxHead && !live);
   // Without log-wifi=1 no clock is read and no segment order is kept.
   gIf = 1; gRxProfile = false; const auto times = gRxTime; const auto clock = ticks; const auto orders = ordered;
   on_rx(a.data(), a.size()); flush_rx(); age_rx_spares(); age_rx_spares();
   assert(ticks == clock && ordered == orders && gRxTime.alloc == times.alloc && gRxTime.copy == times.copy && gRxTime.input == times.input && !live);
-  puts("PASS: production RX batching, 16-packet refill kept between batches and aged out when idle, pressure flush/retry, packet chains, "
+  puts("PASS: production RX batching, BPF input tap (single + ARP + chained + drop exclusion), 16-packet refill kept between batches and aged out when idle, pressure flush/retry, packet chains, "
        "alignment, classification from the copy, stage timing only on request and input-error ownership");
 }
 '''
 (out / "test.cpp").write_text(prefix + production + tests)
-subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
-                "-fsanitize=address,undefined", str(out / "test.cpp"), "-o", str(out / "test")], check=True)
-result = subprocess.run([str(out / "test")], check=True, text=True, capture_output=True)
-print(result.stdout, end="")
+outputs = []
+for eth_mode in (1, 0):
+    exe = out / f"test_eth{eth_mode}"
+    subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+                    f"-DSHENG_WIFI_ETHERNET={eth_mode}",
+                    "-fsanitize=address,undefined", str(out / "test.cpp"), "-o", str(exe)], check=True)
+    result = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
+    print(f"[eth={eth_mode}] {result.stdout}", end="")
+    outputs.append(f"[eth={eth_mode}] {result.stdout}")
 (out / "report.json").write_text(json.dumps({
     "passed": True, "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
     "mbuf_and_ifnet_substituted": True, "hardware_verified": False,
-    "output": result.stdout,
+    "output": "".join(outputs),
 }, indent=2) + "\n")

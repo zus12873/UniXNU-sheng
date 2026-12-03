@@ -243,6 +243,13 @@ def main():
             raise SystemExit(f"FAIL: awdl_host_test exited with {run.returncode}")
         print(run.stdout, end="")
 
+    awdl_src = (ROOT / "package/WifiAwdl.cpp").read_text()
+    tap_pos = awdl_src.find("bpf_tap_in(ifp, DLT_EN10MB, m, nullptr, 0);")
+    adj_pos = awdl_src.find("mbuf_adj(m, 14);")
+    if "#include <net/bpf.h>" not in awdl_src or tap_pos < 0 or adj_pos < 0 or tap_pos >= adj_pos:
+        raise SystemExit("FAIL: WifiAwdl.cpp must include <net/bpf.h> and call bpf_tap_in before mbuf_adj(m, 14)")
+    print("PASS: WifiAwdl.cpp RX BPF tap ordering check")
+
 
 if __name__ == "__main__":
     main()

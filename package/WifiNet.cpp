@@ -487,6 +487,10 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
   note_frame(frame, held, false);
   if (gRxProfile) note_order(frame, held);
   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
+  // Deliver inbound Ethernet frames to /dev/bpf before stripping the 14-byte header: ifnet_input() does not call
+  // bpf_tap_in(), and macOS IPConfiguration's arp_client_detect() reads router ARP replies through /dev/bpf (without
+  // this tap, RouterARPTimedOut stalls IPv4 publish and status-bar Wi-Fi sync for 60 s). Lock-free early return when idle.
+  bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0);
   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
   mbuf_setnextpkt(m, nullptr);
   if (gRxTail) mbuf_setnextpkt(gRxTail, m); else gRxHead = m;
@@ -518,6 +522,12 @@ errno_t if_output(ifnet_t ifp, mbuf_t m) {
     // The frame's kind, read in place when its first buffer holds all of it (an acknowledgement does).
     if (mbuf_len(m) >= length) note_frame(static_cast<const uint8_t *>(mbuf_data(m)), length, true);
     else note_packet(m, length, mbuf_read, true);
+#if !(defined(SHENG_WIFI_ETHERNET) && SHENG_WIFI_ETHERNET)
+    // On macOS (SHENG_WIFI_ETHERNET), IONetworkInterface::dequeueOutputPackets already invokes feedPacketOutputTap
+    // before ShengEthernet::outputPacket(); tap outbound frames here only on raw ifnet builds (iPadOS) before handing
+    // ownership of m to nw_wifi_tx_packet().
+    if (ifp) bpf_tap_out(ifp, DLT_EN10MB, m, nullptr, 0);
+#endif
     // A refused frame is counted (the traffic line shows the count); the first ones are also written out.
     int result = nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release);
     if (result) {

@@ -19,6 +19,9 @@
 #include <sys/kpi_mbuf.h>
 #include <sys/systm.h>
 #include <net/kpi_interface.h>
+extern "C" {
+#include <net/bpf.h>
+}
 #include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
@@ -142,6 +145,7 @@ void onAwdlRx(const uint8_t *eth, size_t len) {
   memcpy(mbuf_data(m), eth, len);
   mbuf_pkthdr_setlen(m, len);
   mbuf_pkthdr_setrcvif(m, ifp);
+  bpf_tap_in(ifp, DLT_EN10MB, m, nullptr, 0);
   mbuf_pkthdr_setheader(m, mbuf_data(m));
   mbuf_adj(m, 14);
   if (ifnet_input(ifp, m, nullptr) != 0) {
