@@ -20,8 +20,10 @@ def function(signature):
 
 signatures = ('uint32_t nextToken(', 'uint32_t captureMapHandle(', 'bool mapCaptureBuffer(',
               'void pumpStockPlayback() {', 'bool shutdownStockAmps(', 'bool prepareStockAmps(',
-              'bool setupAmps(', 'bool playStockAmps(', 'bool outputStockAmps(', 'bool pauseStockAmps(', 'bool checkStockAmps(',
+              'bool setupAmps(', 'bool playStockAmps(', 'bool outputStockAmps(', 'bool muteStockAmps(',
+              'bool unmuteStockAmps(', 'bool pauseStockAmps(', 'bool checkStockAmps(',
               'bool submit(', 'bool graphs(', 'bool powerUpAmps(', 'void startOutput(', 'void stopOutput() {',
+              'void syncOutputMute(',
               'bool askCapture(', 'void startInput(', 'void stopInput() {', 'void captured(',
               'void handle(const ArAnswer &a) {', 'void observeStockDspState(', 'bool openGraphs(', 'bool stockDapPolicy(',
               'bool stageStockGraph(', 'bool resetStockAmps(', 'bool recoverStockOutput() {',

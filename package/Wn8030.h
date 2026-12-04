@@ -210,6 +210,45 @@ struct wn8030_mt_batch {
 unsigned wn8030_mt_report(struct wn8030_mt *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT], uint32_t now_ms,
                           struct wn8030_mt_batch *out);
 
+/* Keyboard backlight idle auto-off, mic indicator LED, typing palm window, and user-activity rate-limit policies. */
+#define WN8030_BACKLIGHT_IDLE_MS 30000u
+#define WN8030_TYPING_PALM_MS 250u
+#define WN8030_USER_ACTIVITY_MIN_MS 3000u
+
+static inline uint8_t wn8030_effective_backlight(uint32_t level, int input_enabled, int display_off, int sleeping, int idle_off)
+{
+    if (!input_enabled || display_off || sleeping || idle_off) return 0u;
+    return (uint8_t)(level > WN8030_BACKLIGHT_MAX ? WN8030_BACKLIGHT_MAX : level);
+}
+
+static inline int wn8030_backlight_idle_expired(uint32_t level, uint64_t last_input_ms, uint64_t now_ms)
+{
+    if (level == 0u || now_ms < last_input_ms) return 0;
+    return (now_ms - last_input_ms) >= WN8030_BACKLIGHT_IDLE_MS ? 1 : 0;
+}
+
+static inline uint8_t wn8030_effective_mic_led(int input_enabled, int display_off, int sleeping, uint32_t mic_active)
+{
+    return (input_enabled && !display_off && !sleeping && mic_active != 0u) ? WN8030_LED_MIC_ON : WN8030_LED_MIC_OFF;
+}
+
+static inline int wn8030_rate_limit_elapsed(uint64_t last_ms, uint64_t now_ms, uint32_t interval_ms)
+{
+    if (last_ms == 0u) return 1;
+    if (now_ms < last_ms) return 0;
+    return (now_ms - last_ms) >= interval_ms ? 1 : 0;
+}
+
+/* Returns 1 when a keyboard report has any non-modifier key pressed (bytes 3..8), leaving pure modifier holds alone for Cmd+click. */
+static inline int wn8030_is_typing_key(const uint8_t report[WN8030_KEYBOARD_REPORT])
+{
+    if (!report || report[0] != WN8030_KEYBOARD_ID) return 0;
+    for (unsigned i = 3u; i < WN8030_KEYBOARD_REPORT; ++i) {
+        if (report[i] != 0u) return 1;
+    }
+    return 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -41,6 +41,7 @@ extern "C" {
 #include "WifiScanResult.h"
 #include "WifiScanPolicy.h"
 #include "WifiLink.h"
+#include "ShengPowerPolicy.h"
 static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -158,6 +159,8 @@ int gAssocResult = kAssocPending;
 bool gAssocModern;
 bool gJoinPending;
 uint32_t gConnectionId, gLastCleanedConnectionId;
+volatile uint32_t gPowerSaveMode;   // Apple80211 kPowerSave setting (0 off, 1 fast PS, 2 max PS)
+uint64_t gLastPsScanMs;
 unsigned gScanCursor, gScanning;
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
 sheng_wifi_air gAir;
@@ -625,6 +628,12 @@ void country(char cc[3]) {
     if (fw[0] >= 'A' && fw[0] <= 'Z' && fw[1] >= 'A' && fw[1] <= 'Z') { cc[0] = fw[0]; cc[1] = fw[1]; }
   }
 }
+uint32_t effective_power_save() {
+  const uint32_t req = __atomic_load_n(&gPowerSaveMode, __ATOMIC_ACQUIRE);
+  if (req != 0u) return req;
+  return sheng_power_read_mode() == SHENG_PM_LOW_POWER ? 1u : 0u;
+}
+
 int map_state(unsigned s) { switch (s) { case NW_STA_SCANNING: return 1; case NW_STA_AUTH: return 2; case NW_STA_ASSOC: case NW_STA_KEYS: return 3; case NW_STA_UP: return 4; default: return 0; } }
 
 int apple80211(bool set, apple80211req &rq) {
@@ -679,7 +688,9 @@ int apple80211(bool set, apple80211req &rq) {
       const uint64_t now = continuous_ms();
       if (st.state != NW_STA_UP) gLinkUpMs = 0; else if (!gLinkUpMs) gLinkUpMs = now;
       const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
-      if (!sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
+      const bool psThrottle = link == ShengWifiLinkUp && nw_wifi_bss_count() > 0 && effective_power_save() != 0u &&
+                              gLastPsScanMs != 0u && now >= gLastPsScanMs && (now - gLastPsScanMs) < 60000u;
+      if (psThrottle || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
         gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
@@ -689,7 +700,10 @@ int apple80211(bool set, apple80211req &rq) {
       int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr, ssid && ssidLength <= 32 ? ssidLength : 0,
                                             frequencies ? mhz : nullptr, frequencies);
       if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
-      if (!merged) sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
+      if (!merged) {
+        sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
+        gLastPsScanMs = now;
+      }
       sheng_wifi_wake(); return 0; }
     case kAssociate: {
       assoc_parameters a{};
@@ -732,7 +746,25 @@ int apple80211(bool set, apple80211req &rq) {
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       return r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
-    case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
+    case kPowerSave: {
+      // Safe driver-level power-save state (throttles joined background scans & trims idle DMA pool; never powers off PCIe0/WCN).
+      uint32_t mode = 0;
+      if (rq.req_len >= 8 && rq.req_data) {
+        uint32_t v[2] = {};
+        if (copy_in(rq, v, sizeof v)) return EFAULT;
+        mode = v[1];
+      } else if (rq.req_len >= 4 && rq.req_data) {
+        if (copy_in(rq, &mode, sizeof mode)) return EFAULT;
+      } else {
+        mode = static_cast<uint32_t>(rq.req_val);
+      }
+      if (mode > 2u) return EINVAL;
+      const uint32_t prev = __atomic_exchange_n(&gPowerSaveMode, mode, __ATOMIC_ACQ_REL);
+      if (mode != 0u && prev == 0u) nw_wifi_buffer_pool_trim();
+      log(6, "wifi-net: powersave set %u (pm=%u)", mode, sheng_power_read_mode());
+      return 0;
+    }
+    case kScanCacheClear: case kLocale: case kCountryCode: case kAuthType: case kCipherKey: return 0;
     case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
     case kProtocolCleanupComplete: {
       uint32_t id = 0;
@@ -752,7 +784,7 @@ int apple80211(bool set, apple80211req &rq) {
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
-  case kPowerSave: return answer_value(rq, 0);
+  case kPowerSave: return answer_value(rq, effective_power_save());
   case kCardCaps: sheng_wifi_caps_fill(out.raw); return answer_bytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES);   // WifiScan.h
   case kPhyMode: w[0] = 1; w[1] = SHENG_APPLE80211_SUPPORTED_MODES; w[2] = st.state == NW_STA_UP ? sheng_wifi_apple_phy_mode(st.phy_mode, st.freq_mhz) : 0; return copy_out(rq, w, 12);
   case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len);

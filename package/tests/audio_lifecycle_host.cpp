@@ -18,6 +18,13 @@ static unsigned checks;
 constexpr uint32_t kPort=0x2001,kRate=48000,kChannels=2,kPeriodFrames=480,kPeriodBytes=1920;
 constexpr uint32_t kSlots=8,kInFlight=4,kRingFrames=SHENG_AUDIO_RING_FRAMES,kBufferBytes=65536,kRing=16;
 constexpr uint32_t kCapBytes=960,kCapSlots=8,kCapOffset=32768;
+constexpr uint32_t kAudioOutputMuted=1u<<4;
+static volatile uint32_t sheng_audio_mic_active,sheng_audio_muted;
+static unsigned micEdgeCalls;
+static void setMicActive(bool active){
+    const uint32_t next=active?1u:0u;
+    if(sheng_audio_mic_active!=next){sheng_audio_mic_active=next;++micEdgeCalls;}
+}
 const uint32_t kMicUp[2]={AR_SG_MIC,AR_SG_CAPTURE},kMicDown[2]={AR_SG_CAPTURE,AR_SG_MIC};
 static uint64_t clockMs;
 static uint64_t nowMs(){return clockMs;}
@@ -57,7 +64,7 @@ static struct {
     int16_t *out,*in;
     ShengAudioControl *ctl;
     bool running,statusRead,tone,micReady,capturing,outputFault,inputFault,outputBlocked,inputBlocked;
-    bool legacyGraphs,stockGraphs,priming,stockDapEnabled,outputMapUncertain,inputMapUncertain,micHardwareReady;
+    bool legacyGraphs,stockGraphs,priming,stockDapEnabled,outputMapUncertain,inputMapUncertain,micHardwareReady,hwMuted;
     uint32_t recoveryAttempts,inputRecoveryAttempts,micGraphMask;
     uint64_t next,done,first,capNext,capDone,capPos,outputProgress,inputProgress,outputRetry,inputRetry,ampProgress;
     uint32_t inFlight,capInFlight;
@@ -110,8 +117,12 @@ extern "C" int cs35_halo_play(const Cs35HaloIo *io,Cs35HaloRuntime *r){
     return phase(io,r,Cs35HaloRunning,Cs35HaloPlaying,plays,"play");
 }
 extern "C" int cs35_halo_output(const Cs35HaloIo *io,Cs35HaloRuntime *r){
-    CHECK(gAudio.done-gAudio.first>=kInFlight && gAudio.priming);
-    CHECK(!(control.state&ShengAudioOutputRunning));
+    if(!gAudio.hwMuted){
+        CHECK(gAudio.done-gAudio.first>=kInFlight && gAudio.priming);
+        CHECK(!(control.state&ShengAudioOutputRunning));
+    } else {
+        CHECK(gAudio.running && !gAudio.priming);
+    }
     if(dropDsp)gAudio.up=0;
     return phase(io,r,Cs35HaloPlaying,Cs35HaloAudible,outputs,"output");
 }
@@ -261,5 +272,30 @@ int main(){
     for(int step=1;step<=8;++step){reset();commandFailure=step;CHECK(!openMicGraphs() && !gAudio.micReady);CHECK(commands.back().opcode==AR_OP_GRAPH_CLOSE);}
     reset();CHECK(openMicGraphs() && commands.size()==8 && gAudio.micGraphMask==3);CHECK(closeMicGraphs(true,true,true) && !gAudio.micGraphMask);
     reset();gAudio.token=UINT32_MAX-1;CHECK(nextToken()==UINT32_MAX);CHECK(!nextToken() && gAudio.token==UINT32_MAX);
+    // Hardware mute/unmute on stock route: CS35L43 mutes & unmutes cleanly without dropping stream, and starting muted skips outputStockAmps.
+    reset(true);stage();start();autoProgress=false;CHECK(gAudio.running && !gAudio.hwMuted && outputs==6);
+    control.state|=kAudioOutputMuted;syncOutputMute();
+    CHECK(sheng_audio_muted==1 && gAudio.hwMuted && mutes==6 && gAudio.running);
+    for(unsigned i=0;i<6;++i)CHECK(gAudio.ampRuntime[i].phase==Cs35HaloPlaying);
+    CHECK(checkStockAmps()); // health check succeeds while hardware-muted in Cs35HaloPlaying
+    control.state&=~kAudioOutputMuted;syncOutputMute();
+    CHECK(sheng_audio_muted==0 && !gAudio.hwMuted && outputs==12);
+    for(unsigned i=0;i<6;++i)CHECK(gAudio.ampRuntime[i].phase==Cs35HaloAudible);
+    stopOutput();CHECK(!gAudio.running && !gAudio.hwMuted && mutes==12 && pauses==6);
+    // Start while already muted: skips outputStockAmps(), keeps amps in Cs35HaloPlaying until unmuted.
+    clockMs+=1000;autoProgress=true;control.state|=kAudioOutputMuted;startOutput();
+    CHECK(gAudio.running && gAudio.hwMuted && outputs==12);
+    for(unsigned i=0;i<6;++i)CHECK(gAudio.ampRuntime[i].phase==Cs35HaloPlaying);
+    autoProgress=false;stopOutput();CHECK(!gAudio.running && !gAudio.hwMuted && pauses==12);
+    // Legacy mute/unmute powers down / powers up CS35L43 amps.
+    reset(false);native_audio_stats[6]=63;startOutput();CHECK(gAudio.running && !gAudio.hwMuted);
+    const unsigned downBefore=ampDown,upBefore=ampCalls;
+    control.state|=kAudioOutputMuted;syncOutputMute();CHECK(gAudio.hwMuted && ampDown==downBefore+1);
+    control.state&=~kAudioOutputMuted;syncOutputMute();CHECK(!gAudio.hwMuted && ampCalls==upBefore+6);
+    stopOutput();
+    // Mic active edge notifications fire on startInput success and stopInput.
+    reset(true);stage();sheng_audio_mic_active=0;micEdgeCalls=0;
+    startInput();CHECK(gAudio.capturing && sheng_audio_mic_active==1 && micEdgeCalls==1);
+    stopInput();CHECK(!gAudio.capturing && sheng_audio_mic_active==0 && micEdgeCalls==2);
     std::printf("PASS audio lifecycle: %u checks\n",checks);
 }

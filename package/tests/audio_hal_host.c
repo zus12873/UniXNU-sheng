@@ -155,5 +155,63 @@ int main(void) {
         assert(fabsf(db - expectedDb) < .0001f);
         previousDb = expectedDb;
     }
-    puts("PASS actual HAL retired xseq read-only CFNumber 0, zero-write compatibility, nonzero/malformed rejection, stored modes 0..3 ignored without storage/notifications, -72 dB system volume and exact mute; no device opened");
+
+    // Native output mute control (kMute): class, scope, element, settable boolean, shared gControl mute bit, zero gain while preserving gVolume.
+    {
+        AudioObjectID objs[8] = {0};
+        AudioObjectPropertyAddress ca = {kAudioObjectPropertyControlList, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
+        assert(!propertyData(kDevice, &ca, 0, NULL, sizeof objs, &written, objs));
+        assert(written == 2 * sizeof(AudioObjectID) && objs[0] == kVolume && objs[1] == kMute);
+        ca.mScope = kAudioObjectPropertyScopeGlobal;
+        assert(!propertyData(kDevice, &ca, 0, NULL, sizeof objs, &written, objs));
+        assert(written == 3 * sizeof(AudioObjectID) && objs[0] == kVolume && objs[1] == kMute && objs[2] == kInVolume);
+        ca.mSelector = kAudioObjectPropertyOwnedObjects;
+        assert(!propertyData(kDevice, &ca, 0, NULL, sizeof objs, &written, objs));
+        assert(written == 5 * sizeof(AudioObjectID));
+
+        AudioObjectPropertyAddress ma = {kAudioObjectPropertyClass, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        AudioClassID cid = 0;
+        assert(!propertyData(kMute, &ma, 0, NULL, sizeof cid, &written, &cid) && cid == kAudioMuteControlClassID);
+        ma.mSelector = kAudioObjectPropertyBaseClass;
+        assert(!propertyData(kMute, &ma, 0, NULL, sizeof cid, &written, &cid) && cid == kAudioBooleanControlClassID);
+        ma.mSelector = kAudioControlPropertyScope;
+        AudioObjectPropertyScope sc = 0;
+        assert(!propertyData(kMute, &ma, 0, NULL, sizeof sc, &written, &sc) && sc == kAudioObjectPropertyScopeOutput);
+        ma.mSelector = kAudioControlPropertyElement;
+        AudioObjectPropertyElement el = 99;
+        assert(!propertyData(kMute, &ma, 0, NULL, sizeof el, &written, &el) && el == kAudioObjectPropertyElementMain);
+        ma.mSelector = kAudioObjectPropertyCustomPropertyInfoList;
+        assert(!propertyData(kMute, &ma, 0, NULL, sizeof objs, &written, objs) && written == 0);
+
+        ma.mSelector = kAudioBooleanControlPropertyValue;
+        settable = false;
+        assert(HasProperty(NULL, kMute, 0, &ma));
+        assert(!IsPropertySettable(NULL, kMute, 0, &ma, &settable) && settable);
+        UInt32 mv = 99;
+        assert(!propertyData(kMute, &ma, 0, NULL, sizeof mv, &written, &mv) && written == sizeof mv && mv == 0);
+        assert(!(gControl->state & kShengAudioOutputMuted));
+        assert(gain() == 1.0f);
+
+        const unsigned notifBefore = notifications;
+        mv = 1;
+        assert(!SetPropertyData(NULL, kMute, 0, &ma, 0, NULL, sizeof mv, &mv));
+        assert(notifications == notifBefore + 1);
+        assert((gControl->state & kShengAudioOutputMuted) != 0u);
+        assert(gain() == 0.0f && atomic_load(&gVolume) == 1.0f);
+        assert(!propertyData(kMute, &ma, 0, NULL, sizeof mv, &written, &mv) && mv == 1);
+
+        // Idempotent mute write emits no duplicate notification.
+        mv = 2;
+        assert(!SetPropertyData(NULL, kMute, 0, &ma, 0, NULL, sizeof mv, &mv));
+        assert(notifications == notifBefore + 1 && (gControl->state & kShengAudioOutputMuted));
+
+        // Unmute restores gain cleanly without altering volume slider.
+        mv = 0;
+        assert(!SetPropertyData(NULL, kMute, 0, &ma, 0, NULL, sizeof mv, &mv));
+        assert(notifications == notifBefore + 2);
+        assert(!(gControl->state & kShengAudioOutputMuted));
+        assert(gain() == 1.0f);
+        assert(SetPropertyData(NULL, kMute, 0, &ma, 0, NULL, sizeof(UInt32) - 1, &mv) == kAudioHardwareBadPropertySizeError);
+    }
+    puts("PASS actual HAL retired xseq read-only CFNumber 0, zero-write compatibility, nonzero/malformed rejection, stored modes 0..3 ignored without storage/notifications, -72 dB system volume, native mute control and exact mute; no device opened");
 }

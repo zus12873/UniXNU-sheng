@@ -604,6 +604,35 @@ int main(int argc, char **argv)
             CHECK(f2.c[1].state == 3 && f2.c[1].slot_id != second && f2.c[1].slot_id != thumb);
         }
     }
+    /* Runtime backlight policy, 30 s idle auto-off, mic LED policy, typing-key detector, and 3 s user-activity rate-limit. */
+    {
+        CHECK(wn8030_effective_backlight(80, 1, 0, 0, 0) == 80);
+        CHECK(wn8030_effective_backlight(150, 1, 0, 0, 0) == WN8030_BACKLIGHT_MAX);
+        CHECK(wn8030_effective_backlight(80, 0, 0, 0, 0) == 0);   /* lid closed / tablet mode */
+        CHECK(wn8030_effective_backlight(80, 1, 1, 0, 0) == 0);   /* display blanked */
+        CHECK(wn8030_effective_backlight(80, 1, 0, 1, 0) == 0);   /* sleeping */
+        CHECK(wn8030_effective_backlight(80, 1, 0, 0, 1) == 0);   /* 30 s idle auto-off */
+
+        CHECK(!wn8030_backlight_idle_expired(0, 1000, 99999));
+        CHECK(!wn8030_backlight_idle_expired(50, 1000, 1000 + WN8030_BACKLIGHT_IDLE_MS - 1));
+        CHECK( wn8030_backlight_idle_expired(50, 1000, 1000 + WN8030_BACKLIGHT_IDLE_MS));
+        CHECK(!wn8030_backlight_idle_expired(50, 5000, 4000));    /* clock guard */
+
+        CHECK(wn8030_effective_mic_led(1, 0, 0, 1) == WN8030_LED_MIC_ON);
+        CHECK(wn8030_effective_mic_led(1, 0, 0, 0) == WN8030_LED_MIC_OFF);
+        CHECK(wn8030_effective_mic_led(0, 0, 0, 1) == WN8030_LED_MIC_OFF);
+        CHECK(wn8030_effective_mic_led(1, 1, 0, 1) == WN8030_LED_MIC_OFF);
+        CHECK(wn8030_effective_mic_led(1, 0, 1, 1) == WN8030_LED_MIC_OFF);
+
+        CHECK( wn8030_rate_limit_elapsed(0, 100, WN8030_USER_ACTIVITY_MIN_MS));
+        CHECK(!wn8030_rate_limit_elapsed(1000, 3999, WN8030_USER_ACTIVITY_MIN_MS));
+        CHECK( wn8030_rate_limit_elapsed(1000, 4000, WN8030_USER_ACTIVITY_MIN_MS));
+        CHECK(!wn8030_rate_limit_elapsed(4000, 3500, WN8030_USER_ACTIVITY_MIN_MS));
+
+        const uint8_t mod_only[WN8030_KEYBOARD_REPORT] = {WN8030_KEYBOARD_ID, 0x08, 0, 0, 0, 0, 0, 0, 0};
+        const uint8_t key_a[WN8030_KEYBOARD_REPORT]    = {WN8030_KEYBOARD_ID, 0x00, 0, 0x04, 0, 0, 0, 0, 0};
+        CHECK(!wn8030_is_typing_key(mod_only) && wn8030_is_typing_key(key_a));
+    }
     printf("PASS WN8030: %u checks\n", checks);
     return 0;
 }

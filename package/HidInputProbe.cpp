@@ -12,6 +12,10 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include <mach/mach_time.h>
+#include <kern/clock.h>
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/pwr_mgt/RootDomain.h>
+#endif
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
@@ -184,6 +188,28 @@ __attribute__((noinline)) void native_hid_live_checkpoint(IOService *device) {
 // the kernel's data segment).
 volatile uint64_t *native_touch_report_ring;
 volatile uint32_t native_touch_report_count;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern volatile uint32_t native_keyboard_lid_closed __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+static volatile uint64_t gHidLastUserActivityMs;
+static void hidTickleUserActivity(void) {
+    if (&native_keyboard_lid_closed && __atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE) != 0u) return;
+    if (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u) return;
+    if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u) return;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint64_t nowMs = ns / 1000000ull;
+    const uint64_t stamped = nowMs ? nowMs : 1ull;
+    uint64_t prev = __atomic_load_n(&gHidLastUserActivityMs, __ATOMIC_ACQUIRE);
+    if (prev && stamped >= prev && stamped - prev < 3000ull) return;
+    if (!__atomic_compare_exchange_n(&gHidLastUserActivityMs, &prev, stamped, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+        IOService *src = reinterpret_cast<IOService *>(static_cast<uintptr_t>(native_hid_input_object));
+        root->requestUserActive(src ? src : static_cast<IOService *>(root), "sheng hid");
+    }
+}
+#endif
 void native_hid_input_observed(unsigned event,int result) {
     if(event<8){native_hid_input_events[event]=native_hid_input_events[event]+1;native_hid_input_results[event]=result;}
     if(event==6 && native_touch_report_ring) {
@@ -191,6 +217,9 @@ void native_hid_input_observed(unsigned event,int result) {
         native_touch_report_ring[n&65535]=mach_absolute_time();
         native_touch_report_count=n+1;
     }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (result == 0 && (event == 5 || event == 6)) hidTickleUserActivity();
+#endif
 }
 __attribute__((noinline)) void native_hid_checkpoint(void) { __asm__ volatile("" ::: "memory"); }
 void native_hid_input_probe(void) {

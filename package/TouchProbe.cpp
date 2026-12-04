@@ -20,6 +20,7 @@
 #include <pexpert/pexpert.h>
 #include "AppsSmmuLock.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include "TouchPen.h"
 #include "TouchPenStroke.h"
 
@@ -62,6 +63,7 @@ extern const uint32_t native_touch_firmware_size __attribute__((weak_import));
 extern volatile uint32_t native_keyboard_lid_closed __attribute__((weak_import));
 // GopFramebuffer (NativeLegacyDisplay.cpp): 1 while the display panel is powered off or blanked.
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 }
 
 extern "C" {
@@ -1008,6 +1010,17 @@ static void touchThread(void *, wait_result_t) {
             outTimeNs = penTicksToNs(pressureTime);
             outConnected = kernelBle || (pressureTime != 0);
         };
+        const auto touchTickleUserActivity = [&] {
+            static uint64_t lastActivityMs = 0;
+            if (touchResting()) return;
+            if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) return;
+            const uint64_t nowMs = penTicksToNs(mach_absolute_time()) / 1000000ull;
+            if (lastActivityMs && nowMs >= lastActivityMs && nowMs - lastActivityMs < 3000ull) return;
+            if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+                lastActivityMs = nowMs ? nowMs : 1ull;
+                root->requestUserActive(root, "sheng touch");
+            }
+        };
         const auto emitPenOutput = [&](const penStroke::Output &out, uint32_t buttons, bool wasInRange) {
             if (out.action == penStroke::Action::ReleaseRange) {
                 native_hid_pen_report(out.x, out.y, 0, 0, 0, 0);
@@ -1020,6 +1033,7 @@ static void touchThread(void *, wait_result_t) {
                 native_pen_thp_diag[6] = static_cast<uint32_t>(out.y);
                 native_pen_thp_diag[7] = static_cast<uint32_t>(out.pressure);
                 const bool sent = native_hid_pen_report(out.x, out.y, out.pressure, flags, out.tx, out.ty);
+                if (sent) touchTickleUserActivity();
                 if (!sent && !wasInRange) penStrokeState.inRange = false;
             }
         };
@@ -1282,6 +1296,9 @@ static void touchThread(void *, wait_result_t) {
                         const auto begins = pathTrace.lock && &native_touch_edge_stats ? native_touch_edge_stats[1] : 0;
                         const auto edges = pathTrace.lock && &native_touch_edge_stats ? native_touch_edge_stats[2] : 0;
                         publish(static_cast<unsigned>(n), out);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                        if (n > 0 && !gScriptedDown) touchTickleUserActivity();
+#endif
                         if (pathTrace.lock) {
                             touch_trace_row frame = {};
                             frame.irq_us = touchUs(irq);

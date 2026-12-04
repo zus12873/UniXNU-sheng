@@ -41,7 +41,7 @@ namespace {
     0x09, 0x31, 0x26, 0xef, 0x07, 0x46, 0x2b, 0x02, 0x81, 0x02, \
     0x65, 0x00, 0x55, 0x00, 0x45, 0x00, \
     0xc0,
-#if NATIVE_COVER_POINTER
+#if NATIVE_COVER_POINTER && defined(__APPLE__)
 #define COVER_CONST __attribute__((section("__DATA_CONST,__const")))
 #else
 #define COVER_CONST
@@ -395,7 +395,9 @@ public:
         gateAdded = true;
         inputReport = IOBufferMemoryDescriptor::withCapacity(kLongestReport, kIODirectionNone);
         if (!inputReport) return false;
-        // The generic HID event personality, as for any keyboard; not built in.
+        // The generic HID event personality, as for any keyboard; keep Built-In unset here so Apple's TopCase
+        // keyboard mapper does not alter Xiaomi's key layout (ShengTrackpadCover sets Built-In = true instead, and
+        // palm contacts without hardware confidence are lifted in wn8030_touchpad_report / KeyboardProbe.cpp).
         if (!setProperty("HIDDefaultBehavior", true)) return false;
 #if NATIVE_COVER_POINTER
         // Child-before-parent startup: start ShengTrackpadCover before this->IOHIDDevice::start(provider) registers

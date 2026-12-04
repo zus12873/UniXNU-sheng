@@ -34,6 +34,7 @@
 #include <string.h>
 #include "AppsSmmuLock.h"
 #include "KeyboardService.h"
+#include "ShengPowerPolicy.h"
 extern "C" {
 #include "GeniI2c.h"
 #include "Wn8030.h"
@@ -87,6 +88,13 @@ extern "C" {volatile int32_t native_keyboard_touch_range[4] = {-1, -1, -1, -1};}
 // service ready), [2] rounds started, [3] tokens sent, [4] rounds timed out, [5] stale tokens (for a round that had ended), then the
 // gen of the last authentication and its ms from the request to the token sent.
 extern "C" {volatile uint32_t native_keyboard_auth[8];}
+extern "C" {volatile uint64_t native_keyboard_last_input_abs;}
+extern "C" {
+extern volatile uint32_t sheng_audio_mic_active __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern volatile uint32_t sheng_screen_blanked __attribute__((weak_import));
+}
 
 namespace {
 // The log lines below pass their formats as literals: XNU keeps a kernel message in the unified log only when its format lies in
@@ -145,11 +153,17 @@ struct Keyboard {
     volatile int busResult;
     volatile uint32_t mcuIrqs, hallIrqs;
     volatile uint32_t capsWanted, capsRequests;
+    volatile uint32_t backlightWanted, backlightRequests;
+    volatile uint32_t micLedRequests, blankRequests;
     // Thread state.
-    uint32_t hallSeen, capsSeen;
+    uint32_t hallSeen, capsSeen, backlightSeen, micLedSeen, blankSeen;
     kb_link link;                 // whether the cover is on and whether its link is up (KeyboardLink.h)
     bool inputEnabled, lid, tablet, caps, hallPending;
+    bool backlightIdleOff, lastBlanked, detachPending;
+    uint8_t cyclePhase;           // 0 normal, 1 fallback VBUS off (350 ms), 2 fallback VBUS on (450 ms)
+    uint32_t authSinceEpoch, coverCycles;
     uint64_t hallDue, hallPoll;   // milliseconds
+    uint64_t lastInputMs, lastTypingKeyMs, lastUserActivityMs, detachDueMs, cycleDueMs;
     KeyboardService service;
     IOService *hid;
     bool classRegistered;
@@ -487,15 +501,43 @@ void releaseInputs() {
     sheng_keyboard_cover_input(hid, touchpad, sizeof touchpad);
 }
 
+bool screenExplicitlyBlanked() {
+    return &sheng_screen_blanked && __atomic_load_n(&sheng_screen_blanked, __ATOMIC_ACQUIRE) != 0;
+}
+
+bool displayBlanked() {
+    const bool panelOff = &native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0;
+    const bool sleeping = &sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0;
+    return panelOff || screenExplicitlyBlanked() || sleeping;
+}
+
+void tickleUserActivity(uint64_t now) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    Keyboard *kb = gKb;
+    if (kb->lid || kb->tablet) return;
+    if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) return;
+    if (!wn8030_rate_limit_elapsed(kb->lastUserActivityMs, now, WN8030_USER_ACTIVITY_MIN_MS)) return;
+    if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+        kb->lastUserActivityMs = now ? now : 1;
+        root->requestUserActive(kb->hid ? kb->hid : static_cast<IOService *>(root), "sheng keyboard");
+    }
+#else
+    (void)now;
+#endif
+}
+
 // The controller's side of the input state: touchpad reports, indicator LEDs and the backlight.
 bool applyInputState() {
     Keyboard *kb = gKb;
-    if (!kb->link.attached) return true;
+    if (!kb->link.attached || kb->cyclePhase != 0) return true;
     const bool on = kb->inputEnabled;
+    const bool blank = displayBlanked();
+    const bool sleeping = &sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0;
+    const uint32_t mic = &sheng_audio_mic_active ? __atomic_load_n(&sheng_audio_mic_active, __ATOMIC_ACQUIRE) : 0u;
     bool ok = control(WN8030_CMD_TOUCHPAD, on ? 1 : 0);
-    ok = control(WN8030_CMD_INDICATOR, on && kb->caps ? WN8030_LED_CAPS_ON : WN8030_LED_CAPS_OFF) && ok;
-    ok = control(WN8030_CMD_INDICATOR, WN8030_LED_MIC_OFF) && ok;
-    ok = control(WN8030_CMD_BACKLIGHT, on ? kb->backlight : 0) && ok;
+    ok = control(WN8030_CMD_INDICATOR, (on && !blank && !sleeping && kb->caps) ? WN8030_LED_CAPS_ON : WN8030_LED_CAPS_OFF) && ok;
+    ok = control(WN8030_CMD_INDICATOR, wn8030_effective_mic_led(on, blank, sleeping, mic)) && ok;
+    ok = control(WN8030_CMD_BACKLIGHT, wn8030_effective_backlight(kb->backlight, on, blank, sleeping, kb->backlightIdleOff)) && ok;
     return ok;
 }
 
@@ -516,27 +558,49 @@ void endRound(const char *why) {
 
 void attachCover() {
     Keyboard *kb = gKb;
+    const uint64_t now = nowMs();
+    kb->detachPending = false;
+    kb->cyclePhase = 0;
+    kb->authSinceEpoch = 0;
+    kb->backlightIdleOff = false;
+    kb->lastInputMs = now;
     kb->caps = false;                 // the controller keeps the Caps Lock LED between attaches; the system starts with it off
     kb->service.statePending = true;
-    kb->hid = createHid();
+    if (!kb->hid) kb->hid = createHid();
     if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
     else bump(8, 1 << 24);
-    kb->service.keepalive = nowMs();
+    kb->service.keepalive = now;
     if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);
     native_keyboard_stats[8] = (native_keyboard_stats[8] & ~0xff) + 0x100 + 1;
 }
 
 void detachCover() {
     Keyboard *kb = gKb;
+    kb->detachPending = false;
+    kb->cyclePhase = 0;
+    kb->authSinceEpoch = 0;
     kb->service.statePending = false;
     endRound("detach");               // a token still owed to the round is dropped when it comes
+    releaseInputs();
+    if (kb->hid) sheng_keyboard_cover_enable(kb->hid, false);
     if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(0);
-    if (IOService *hid = kb->hid) {
-        kb->hid = nullptr;
-        hid->terminate();
-        hid->release();
-    }
+    // Keep kb->hid persistent across cover detach/re-attach so WindowServer/systemsettingsagent never churns.
     native_keyboard_stats[8] = native_keyboard_stats[8] & ~0xff;
+}
+
+// Fallback power cycle when the cover keeps requesting authentication without reaching Done (before its 7-request lockout).
+void startCoverCycle(uint64_t now) {
+    Keyboard *kb = gKb;
+    if (!kb->link.attached || kb->cyclePhase != 0) return;
+    kb->cyclePhase = 1;
+    kb->cycleDueMs = now + 350;
+    kb->detachPending = false;
+    endRound("power refresh cycle");
+    kb->service.statePending = false;
+    releaseInputs();
+    control(WN8030_CMD_KEYBOARD_POWER, 0);
+    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(0);
+    IOLog("sheng keyboard: fallback cover auth refresh cycle #%u started (auth=%u)\n", kb->coverCycles + 1, kb->authSinceEpoch);
 }
 
 // The cover's link dropped while the cover stayed on (KeyboardLink.h): nothing stays pressed while its controller is away, and the
@@ -550,8 +614,13 @@ void interruptCover() {
 // The cover is announced again while it is on: it gets its state again, and the keep-awake command at once.
 void resumeCover() {
     Keyboard *kb = gKb;
+    const uint64_t now = nowMs();
+    kb->detachPending = false;
+    kb->backlightIdleOff = false;
+    kb->lastInputMs = now;
     kb->service.statePending = true;
-    kb->service.keepalive = nowMs();
+    kb->service.keepalive = now;
+    if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
     if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);
     native_keyboard_stats[8] = native_keyboard_stats[8] & ~2;
 }
@@ -590,12 +659,13 @@ void readHall() {
     kb->tablet = !level(PinTablet);
     native_keyboard_stats[9] = (native_keyboard_stats[9] & ~3) | (kb->lid ? 1 : 0) | (kb->tablet ? 2 : 0);
     publishLid(kb->lid, kb->lid != wasLid);
-    const bool enabled = !kb->lid && !kb->tablet;
+    const bool enabled = !kb->lid && !kb->tablet && !screenExplicitlyBlanked();
     if (enabled == kb->inputEnabled) return;
     kb->inputEnabled = enabled;
     native_keyboard_stats[10] = enabled;
     if (!enabled) releaseInputs();
-    if (kb->hid) sheng_keyboard_cover_enable(kb->hid, enabled);
+    else {kb->backlightIdleOff = false; kb->lastInputMs = nowMs();}
+    if (kb->hid && kb->link.attached) sheng_keyboard_cover_enable(kb->hid, enabled);
     kb->service.statePending = true;
 }
 
@@ -722,6 +792,7 @@ void takeToken() {
         return;
     }
     wn8030_auth_sent_token(&kb->auth, now);
+    kb->authSinceEpoch = 0;
     kb->service.statePending = kb->link.attached;   // the cover gets its backlight, LEDs and touchpad state again
     kb->authGen = gen;
     kb->authMs = now - kb->authStart;
@@ -742,13 +813,41 @@ bool handleFrame() {
     bump(6);
     Wn8030Frame f;
     const int kind = wn8030_parse(kb->frame, &f);
-    const uint32_t now = static_cast<uint32_t>(nowMs());
+    const uint64_t now64 = nowMs();
+    const uint32_t now = static_cast<uint32_t>(now64);
     kb_link_event link = KbLinkNone;
+    bool deferDetach = false;
+    bool cancelDetach = false;
     if (kind == Wn8030Attach) {
-        static const char *const kWhat[] = {nullptr, "attached", "detached", "link interrupted", "link resumed", "attached again"};
-        link = kb_link_report(&kb->link, f.attached, now);
-        if (link != KbLinkNone) logAttach(kWhat[link], now);
-        else if (f.attached < 0) logAttach("changing", now);
+        if (f.attached == 0 && kb->link.attached) {
+            if (kb->cyclePhase == 0) {
+                deferDetach = true;
+                releaseInputs();
+                if (!kb->detachPending) {
+                    kb->detachPending = true;
+                    kb->detachDueMs = now64 + 500;
+                }
+            }
+        } else if (f.attached == 1 && kb->cyclePhase != 0) {
+            kb->detachPending = false;
+            kb->cyclePhase = 0;
+            kb->authSinceEpoch = 0;
+            kb->backlightIdleOff = false;
+            kb->lastInputMs = now64;
+            kb->service.keepalive = now64;
+            kb->service.statePending = true;
+            if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
+            if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);
+        } else {
+            if (f.attached == 1 && kb->detachPending) {
+                kb->detachPending = false;
+                cancelDetach = true;
+            }
+            static const char *const kWhat[] = {nullptr, "attached", "detached", "link interrupted", "link resumed", "attached again"};
+            link = kb_link_report(&kb->link, f.attached, now);
+            if (link != KbLinkNone) logAttach(kWhat[link], now);
+            else if (f.attached < 0) logAttach("changing", now);
+        }
     } else if (kind == Wn8030AuthRequest || kind == Wn8030AuthInit || kind == Wn8030AuthChallenge) {
         // The line shows what the cover sent (its request, its uid, its challenge) and how long ago its input came, so that the log
         // tells when a cover that stops sending input does so relative to its requests; `auth` counts the frames before this. The uid
@@ -761,8 +860,11 @@ bool handleFrame() {
     kb_trace_push(&kb->trace, now, traceKind(kind));
     switch (kind) {
     case Wn8030Keyboard: case Wn8030Consumer: case Wn8030Touchpad:
-        if (kb->hid && kb->inputEnabled) {
+        if (kb->hid && kb->inputEnabled && !screenExplicitlyBlanked()) {
             uint8_t touchpad[WN8030_TOUCHPAD_REPORT];
+            if (f.kind == Wn8030Keyboard && wn8030_is_typing_key(f.report)) {
+                kb->lastTypingKeyMs = now64;
+            }
             if (f.kind == Wn8030Touchpad) {
                 for (uint32_t i = 0; i < WN8030_TOUCHPAD_FINGERS; ++i) {
                     const uint8_t *finger = f.report + 2 + 6 * i;
@@ -774,19 +876,45 @@ bool handleFrame() {
                     if (r[2] < 0 || y < r[2]) r[2] = y;
                     if (y > r[3]) r[3] = y;
                 }
+                // While actively typing, strictly reject unconfident palm contacts even if keyboard-lone=1 is active.
+                const int savedLone = wn8030_keep_lone_contact;
+                if (savedLone && kb->lastTypingKeyMs && now64 >= kb->lastTypingKeyMs &&
+                    now64 - kb->lastTypingKeyMs < WN8030_TYPING_PALM_MS) {
+                    wn8030_keep_lone_contact = 0;
+                }
                 bump(16, (int32_t)wn8030_touchpad_report(f.report, touchpad));
+                wn8030_keep_lone_contact = savedLone;
+            }
+            bool activeCover = (f.kind != Wn8030Touchpad) || (touchpad[1] != 0);
+            if (!activeCover) {
+                for (uint32_t i = 0; i < WN8030_TOUCHPAD_FINGERS; ++i) {
+                    if (touchpad[2 + 6 * i] & 1u) {activeCover = true; break;}
+                }
+            }
+            if (activeCover) {
+                __atomic_store_n(&native_keyboard_last_input_abs, mach_absolute_time(), __ATOMIC_RELEASE);
+                kb->lastInputMs = now64;
+                if (kb->backlightIdleOff) {
+                    kb->backlightIdleOff = false;
+                    kb->service.statePending = kb->link.attached;
+                }
+                tickleUserActivity(now64);
             }
             sheng_keyboard_cover_input(kb->hid, f.kind == Wn8030Touchpad ? touchpad : f.report, f.length);
             bump(7, f.kind == Wn8030Keyboard ? 1 : f.kind == Wn8030Consumer ? 0x100 : 0x10000);
         }
         break;
     case Wn8030Attach:
+        if (deferDetach) break;
         switch (link) {
         case KbLinkAttached: attachCover(); break;
         case KbLinkDetached: detachCover(); break;
         case KbLinkInterrupted: interruptCover(); break;
         case KbLinkResumed: case KbLinkAnnouncedAgain: resumeCover(); break;
-        default: if (f.attached >= 0 && sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(f.attached);
+        default:
+            if (cancelDetach) resumeCover();
+            else if (f.attached >= 0 && sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(f.attached);
+            break;
         }
         break;
     case Wn8030Accel:
@@ -796,6 +924,14 @@ bool handleFrame() {
     case Wn8030AuthRequest: case Wn8030AuthInit: case Wn8030AuthChallenge:
         bump(15);
         answerAuth(f, now);
+        if (kind == Wn8030AuthRequest) {
+            if (f.auth_param != 0x00u && f.auth_param != 0x01u && f.auth_param != 0x64u) {
+                kb->authSinceEpoch = 0;
+            } else if (kb->link.attached && kb->cyclePhase == 0 && kb->auth.stage != Wn8030AuthDone) {
+                ++kb->authSinceEpoch;
+                if (kb->authSinceEpoch >= 4u) startCoverCycle(nowMs());
+            }
+        }
         break;
     case Wn8030Invalid: break;
     default: bump(15, 0x10000); break;
@@ -824,7 +960,11 @@ bool resetBusEngine() {
 // Recover only from communication errors, never from a quiet keyboard. Reset releases the bus; the GENI engine must be idle before
 // its FIFO state is prepared again. Interrupt registrations and the existing HID device survive a controller reload.
 bool recoverController() {
+    Keyboard *kb = gKb;
     releaseInputs();
+    kb->detachPending = false;
+    kb->cyclePhase = 0;
+    kb->authSinceEpoch = 0;
     setOutput(PinSleep, false);
     setOutput(PinReset, false);
     if (!resetBusEngine() || !powerOn(50) || !loadImage()) return false;
@@ -835,12 +975,13 @@ bool recoverController() {
 struct KeyboardIO {
     uint64_t now() const {return nowMs();}
     uint32_t irqs() const {return __atomic_load_n(&gKb->mcuIrqs, __ATOMIC_ACQUIRE);}
-    bool attached() const {return gKb->link.attached;}
+    bool attached() const {return gKb->link.attached && gKb->cyclePhase == 0;}
     bool read() const {return handleFrame();}
     void consumed(uint32_t seen) const {native_keyboard_stats[5] = (int32_t)seen;}
     bool power() const {
         setOutput(PinSleep, true);
-        const bool ok = control(WN8030_CMD_KEYBOARD_POWER, 1);
+        bool ok = control(WN8030_CMD_KEYBOARD_POWER, 1);
+        if (ok && gKb->link.attached) ok = control(WN8030_CMD_TOUCHPAD, gKb->inputEnabled ? 1 : 0);
         if (gKb->hid) sheng_keyboard_cover_tick(gKb->hid);   // the counters reach `ioreg` while the touchpad is quiet too
         return ok;
     }
@@ -891,7 +1032,61 @@ void serve() {
             kb->caps = __atomic_load_n(&kb->capsWanted, __ATOMIC_ACQUIRE) != 0;
             kb->service.statePending = kb->link.attached;
         }
+        const uint32_t blReq = __atomic_load_n(&kb->backlightRequests, __ATOMIC_ACQUIRE);
+        if (blReq != kb->backlightSeen) {
+            kb->backlightSeen = blReq;
+            const uint32_t wanted = __atomic_load_n(&kb->backlightWanted, __ATOMIC_ACQUIRE);
+            kb->backlight = static_cast<uint8_t>(wanted > WN8030_BACKLIGHT_MAX ? WN8030_BACKLIGHT_MAX : wanted);
+            kb->backlightIdleOff = false;
+            kb->lastInputMs = nowMs();
+            kb->service.statePending = kb->link.attached;
+        }
+        const uint32_t micReq = __atomic_load_n(&kb->micLedRequests, __ATOMIC_ACQUIRE);
+        if (micReq != kb->micLedSeen) {
+            kb->micLedSeen = micReq;
+            kb->service.statePending = kb->link.attached;
+        }
+        const uint32_t blankReq = __atomic_load_n(&kb->blankRequests, __ATOMIC_ACQUIRE);
+        if (blankReq != kb->blankSeen) {
+            kb->blankSeen = blankReq;
+            readHall();
+            kb->service.statePending = kb->link.attached;
+        }
+        const bool blankNow = displayBlanked();
+        if (blankNow != kb->lastBlanked) {
+            kb->lastBlanked = blankNow;
+            if (!blankNow) {kb->backlightIdleOff = false; kb->lastInputMs = nowMs();}
+            kb->service.statePending = kb->link.attached;
+        }
         takeToken();
+        const uint64_t tNow = nowMs();
+        if (kb->link.attached && kb->inputEnabled && kb->backlight > 0 && !kb->backlightIdleOff &&
+            wn8030_backlight_idle_expired(kb->backlight, kb->lastInputMs, tNow)) {
+            kb->backlightIdleOff = true;
+            kb->service.statePending = true;
+        }
+        if (kb->detachPending && kb->cyclePhase == 0 && tNow >= kb->detachDueMs) {
+            kb->detachPending = false;
+            if (kb_link_report(&kb->link, 0, static_cast<uint32_t>(tNow)) == KbLinkDetached) {
+                logAttach("detached", static_cast<uint32_t>(tNow));
+                detachCover();
+            }
+        }
+        if (kb->cyclePhase == 1 && tNow >= kb->cycleDueMs) {
+            kb->cyclePhase = 2;
+            kb->cycleDueMs = tNow + 450;
+            kb->authSinceEpoch = 0;
+            ++kb->coverCycles;
+            if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);
+            setOutput(PinSleep, true);
+            control(WN8030_CMD_KEYBOARD_POWER, 1);
+        } else if (kb->cyclePhase == 2 && tNow >= kb->cycleDueMs) {
+            kb->cyclePhase = 0;
+            kb->authSinceEpoch = 0;
+            kb->service.keepalive = tNow;
+            kb->service.statePending = kb->link.attached;
+            if (kb->hid && kb->link.attached) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
+        }
         kb->service.step(io);
         const uint32_t timeouts = kb->auth.timeouts, roundGen = kb->auth.gen;
         const uint8_t roundStage = kb->auth.stage;
@@ -901,12 +1096,23 @@ void serve() {
         publishAuth();
         const uint64_t next = kb->service.deadline(nowMs(), io.irqs());
         const uint64_t hallDeadline = kb->hallPending ? kb->hallDue : kb->hallPoll;
-        const uint64_t due = next < hallDeadline ? next : hallDeadline;
+        uint64_t due = next < hallDeadline ? next : hallDeadline;
+        if (kb->detachPending && kb->detachDueMs < due) due = kb->detachDueMs;
+        if (kb->cyclePhase != 0 && kb->cycleDueMs < due) due = kb->cycleDueMs;
+        if (kb->link.attached && kb->inputEnabled && kb->backlight > 0 && !kb->backlightIdleOff) {
+            const uint64_t idleDue = kb->lastInputMs + WN8030_BACKLIGHT_IDLE_MS;
+            if (idleDue < due) due = idleDue;
+        }
         const uint64_t current = nowMs();
         assert_wait_deadline((event_t)&gWake, THREAD_UNINT, deadlineMs(due > current ? (uint32_t)(due - current) : 1));
         if (kb->service.deadline(nowMs(), io.irqs()) <= nowMs() ||
+            (kb->detachPending && kb->detachDueMs <= nowMs()) ||
+            (kb->cyclePhase != 0 && kb->cycleDueMs <= nowMs()) ||
             kb->hallSeen != __atomic_load_n(&kb->hallIrqs, __ATOMIC_ACQUIRE) ||
             kb->capsSeen != __atomic_load_n(&kb->capsRequests, __ATOMIC_ACQUIRE) ||
+            kb->backlightSeen != __atomic_load_n(&kb->backlightRequests, __ATOMIC_ACQUIRE) ||
+            kb->micLedSeen != __atomic_load_n(&kb->micLedRequests, __ATOMIC_ACQUIRE) ||
+            kb->blankSeen != __atomic_load_n(&kb->blankRequests, __ATOMIC_ACQUIRE) ||
             kb->tokenSeen != __atomic_load_n(&kb->tokenSeq, __ATOMIC_ACQUIRE))
             clear_wait(current_thread(), THREAD_AWAKENED);
         else thread_block(THREAD_CONTINUE_NULL);
@@ -974,6 +1180,26 @@ void keyboardThread(void *, wait_result_t) {
 }
 }  // namespace
 
+extern "C" void sheng_keyboard_blank_changed(void) {
+    if (!gKb) return;
+    __atomic_fetch_add(&gKb->blankRequests, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gWake);
+}
+
+extern "C" void sheng_kb_backlight_apply(uint32_t level) {
+    if (!gKb) return;
+    if (level > WN8030_BACKLIGHT_MAX) level = WN8030_BACKLIGHT_MAX;
+    __atomic_store_n(&gKb->backlightWanted, level, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gKb->backlightRequests, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gWake);
+}
+
+extern "C" void sheng_kb_mic_led_sync(void) {
+    if (!gKb) return;
+    __atomic_fetch_add(&gKb->micLedRequests, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gWake);
+}
+
 extern "C" void sheng_keyboard_probe(void) {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("keyboard", &enabled, sizeof enabled) || enabled != 1 || gKb) return;
@@ -986,12 +1212,21 @@ extern "C" void sheng_keyboard_probe(void) {
     PE_parse_boot_argn("keyboard-khz", &khz, sizeof khz);
     uint32_t lone = 0;
     if (PE_parse_boot_argn("keyboard-lone", &lone, sizeof lone)) wn8030_keep_lone_contact = lone == 1;
-    PE_parse_boot_argn("keyboard-backlight", &backlight, sizeof backlight);
+    const bool hasBlArg = PE_parse_boot_argn("keyboard-backlight", &backlight, sizeof backlight);
     unsigned auth = 1;   // keyboard-auth=0: authentication requests stay unanswered (the devauth service does not start either)
     PE_parse_boot_argn("keyboard-auth", &auth, sizeof auth);
     kb->authEnabled = auth != 0;
     kb->khz = khz == 100 || khz == 400 ? khz : 1000;
-    kb->backlight = static_cast<uint8_t>(backlight > WN8030_BACKLIGHT_MAX ? WN8030_BACKLIGHT_MAX : backlight);
+    if (hasBlArg) {
+        if (backlight > WN8030_BACKLIGHT_MAX) backlight = WN8030_BACKLIGHT_MAX;
+        if (&sheng_kb_backlight_level) __atomic_store_n(&sheng_kb_backlight_level, backlight, __ATOMIC_RELEASE);
+    } else {
+        backlight = sheng_power_read_kb_backlight();
+        if (backlight > WN8030_BACKLIGHT_MAX) backlight = WN8030_BACKLIGHT_MAX;
+    }
+    kb->backlight = static_cast<uint8_t>(backlight);
+    kb->backlightWanted = backlight;
+    kb->lastInputMs = nowMs();
     gKb = kb;
     thread_t thread = nullptr;
     if (kernel_thread_start(keyboardThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
