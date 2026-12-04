@@ -47,10 +47,11 @@ static void test_stats_helpers(void) {
     assert(thermal_level_charger_from_stats(12) == 12);
 
     assert(thermal_level_iopm_warning(THERMAL_LEVEL_NOMINAL) == 0u);
-    assert(thermal_level_iopm_warning(THERMAL_LEVEL_MODERATE) == 5u);
-    assert(thermal_level_iopm_warning(THERMAL_LEVEL_HEAVY) == 100u);
-    assert(thermal_level_iopm_warning(THERMAL_LEVEL_TRAPPING) == 110u);
-    assert(thermal_level_iopm_warning(THERMAL_LEVEL_SLEEPING) == 10u);
+    assert(thermal_level_iopm_warning(THERMAL_LEVEL_MODERATE) == 0u);
+    assert(thermal_level_iopm_warning(THERMAL_LEVEL_HEAVY) == 0u);
+    assert(thermal_level_iopm_warning(THERMAL_LEVEL_TRAPPING) == 100u);
+    assert(thermal_level_iopm_warning(THERMAL_LEVEL_SLEEPING) == 110u);
+    assert(thermal_level_iopm_warning(99u) == 0u);
 }
 
 static void test_multisource_fusion_and_hysteresis(void) {
@@ -193,6 +194,7 @@ static constexpr IOReturn kIOReturnUnsupported = -2;
 #define kIOUserClientDefaultLockingKey "IOUserClientDefaultLocking"
 #define kIOPMThermalLevelWarningKey "Thermal_Level_Warning"
 #define kIOPMOverTemp (1u << 9)
+#define NSEC_PER_SEC 1000000000ull
 
 struct IOLock { std::mutex m; };
 static IOLock *IOLockAlloc() { return new IOLock; }
@@ -281,6 +283,7 @@ public:
 #define OSDynamicCast(cls, ptr) dynamic_cast<cls *>(ptr)
 
 static uint64_t gNowNs = 1000000000ull;
+static uint32_t gIOLogCalls = 0;
 extern "C" {
 kmod_info_t g_kernel_kmod_info = {"com.unixnu.test"};
 int proc_selfpid(void) { return 42; }
@@ -297,7 +300,7 @@ int PE_parse_boot_argn(const char *arg, void *out, int size) {
 uint64_t mach_absolute_time(void) { return gNowNs; }
 void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a; }
 void nanoseconds_to_absolutetime(uint64_t n, uint64_t *a) { *a = n; }
-void IOLog(const char *, ...) {}
+void IOLog(const char *, ...) { ++gIOLogCalls; }
 }
 
 #include "ThermalLevel.cpp"
@@ -315,59 +318,163 @@ int main() {
     sheng_thermal_level_probe();
     assert(native_thermal_level_state == 1);
     assert(sheng_thermal_pressure_level == THERMAL_LEVEL_NOMINAL);
+    assert(gLevel.level == THERMAL_LEVEL_NOMINAL);
     assert(gIopmEvents.size() == 1 && gIopmEvents[0].key == kIOPMThermalLevelWarningKey && gIopmEvents[0].val == 0u);
+    assert(gIOLogCalls == 1);
     assert(gIopmNotifs.empty());
 
-    // Battery warms to 45 C -> Heavy (2) -> IOPM kIOPMThermalLevelWarning (100).
+    // 1. Quiet pressure transitions (0 <-> 1 <-> 2): mTPL & sheng_thermal_pressure_level track full level,
+    //    while IOPM thermal warning stays at 0 with ZERO duplicate notifications or log spam.
+    gNowNs += 1000000000ull;
+    native_battery_stats[4] = 4200; // 42 C -> Moderate (1)
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_MODERATE);
+    assert(gLevel.level == THERMAL_LEVEL_MODERATE);
+    assert(gIopmEvents.size() == 1);
+    assert(gIOLogCalls == 1);
+
+    gNowNs += 1000000000ull;
+    native_battery_stats[4] = 4500; // 45 C -> Heavy (2)
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_HEAVY);
+    assert(gLevel.level == THERMAL_LEVEL_HEAVY);
+    assert(gIopmEvents.size() == 1);
+    assert(gIOLogCalls == 1);
+    assert(gIopmNotifs.empty());
+
+    // Oscillate Heavy <-> Moderate <-> Nominal on CPU7 (95 C / 90 C / 60 C): still zero IOPM events/logs.
+    native_battery_stats[4] = 3200;
+    gNowNs += 1000000000ull;
+    native_thermal_now[THERMAL_GROUP_CPU_D2] = 95000;
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_HEAVY);
+    gNowNs += 1000000000ull;
+    native_thermal_now[THERMAL_GROUP_CPU_D2] = 90000;
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_MODERATE);
+    gNowNs += 1000000000ull;
+    native_thermal_now[THERMAL_GROUP_CPU_D2] = 50000;
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_NOMINAL);
+    assert(gIopmEvents.size() == 1);
+    assert(gIOLogCalls == 1);
+
+    // 2. While sleeping, tick is a no-op.
     gNowNs += 1000000000ull;
     native_battery_stats[4] = 4500;
     sheng_thermal_sample();
     sheng_thermal_level_tick();
     assert(sheng_thermal_pressure_level == THERMAL_LEVEL_HEAVY);
-    assert(gIopmEvents.size() == 2 && gIopmEvents.back().val == 100u);
-    assert(gIopmNotifs.empty());
-
-    // While sleeping, tick is a no-op.
     sheng_system_sleeping = 1;
     gNowNs += 1000000000ull;
     native_battery_stats[4] = 5300;
     sheng_thermal_level_tick();
     assert(sheng_thermal_pressure_level == THERMAL_LEVEL_HEAVY);
+    assert(gIopmEvents.size() == 1);
     assert(gIopmNotifs.empty());
     sheng_system_sleeping = 0;
 
-    // Sustained Battery >= 52 C for 3 s -> THERMAL_LEVEL_SLEEPING (4) -> IOPM Critical (10) + kIOPMOverTemp ONCE.
+    // 3. Severe overheat: Battery 48 C -> TRAPPING (3) -> IOPM kIOPMThermalLevelWarning (100) immediately.
+    native_battery_stats[4] = 4800;
     gNowNs += 1000000000ull;
     sheng_thermal_sample();
     sheng_thermal_level_tick();
     assert(sheng_thermal_pressure_level == THERMAL_LEVEL_TRAPPING);
-    assert(gIopmEvents.back().val == 110u);
+    assert(gIopmEvents.size() == 2 && gIopmEvents.back().val == 100u);
+    assert(gIOLogCalls == 2);
+    assert(gIopmNotifs.empty());
+
+    // 4. 10-second clear hold: brief drop below TRAPPING does not clear IOPM warning early,
+    //    and bouncing back to TRAPPING resets the hold without firing duplicate warnings.
+    native_battery_stats[4] = 3500;
+    gNowNs += 1000000000ull; // t0: start 10 s hold
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_NOMINAL);
+    assert(gIopmEvents.size() == 2 && gIopmEvents.back().val == 100u);
+
+    gNowNs += 5000000000ull; // t0 + 5 s: still held
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(gIopmEvents.size() == 2 && gIopmEvents.back().val == 100u);
+
+    native_battery_stats[4] = 4800; // t0 + 6 s: bounce back to TRAPPING cancels hold, no duplicate event
+    gNowNs += 1000000000ull;
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_TRAPPING);
+    assert(gIopmEvents.size() == 2 && gIopmEvents.back().val == 100u);
+    assert(gIOLogCalls == 2);
+
+    native_battery_stats[4] = 3500; // t1: fresh 10 s hold starts here
+    gNowNs += 1000000000ull;
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_NOMINAL);
+    assert(gIopmEvents.size() == 2);
+
+    gNowNs += 9900000000ull; // t1 + 9.9 s: still held (even though > 10 s since t0)
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(gIopmEvents.size() == 2 && gIopmEvents.back().val == 100u);
+
+    gNowNs += 100000000ull; // t1 + 10.0 s exact boundary: 10 s hold satisfied -> clears back to 0!
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_NOMINAL);
+    assert(gIopmEvents.size() == 3 && gIopmEvents.back().val == 0u);
+    assert(gIOLogCalls == 3);
+
+    // 5. Sustained Battery >= 52 C for 3 s -> TRAPPING (100) -> SLEEPING (110 + kIOPMOverTemp ONCE).
+    native_battery_stats[4] = 5300;
+    gNowNs += 1000000000ull;
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_TRAPPING);
+    assert(gIopmEvents.size() == 4 && gIopmEvents.back().val == 100u);
     assert(gIopmNotifs.empty());
 
     gNowNs += 3000000000ull;
     sheng_thermal_sample();
     sheng_thermal_level_tick();
     assert(sheng_thermal_pressure_level == THERMAL_LEVEL_SLEEPING);
-    assert(gIopmEvents.back().val == 10u);
+    assert(gIopmEvents.size() == 5 && gIopmEvents.back().val == 110u);
     assert(gIopmNotifs.size() == 1 && gIopmNotifs[0] == kIOPMOverTemp);
 
-    // Another tick while still sleeping must NOT spam duplicate kIOPMOverTemp.
+    // Another tick while still sleeping must NOT spam duplicate IOPM warning or kIOPMOverTemp.
     gNowNs += 1000000000ull;
     sheng_thermal_sample();
     sheng_thermal_level_tick();
+    assert(gIopmEvents.size() == 5);
     assert(gIopmNotifs.size() == 1);
 
-    // Cool down -> recovers to Nominal (0) -> IOPM Normal (0).
+    // 6. Cool down from SLEEPING -> Nominal: holds 110 for 10 s, then clears to 0.
     native_battery_stats[4] = 3500;
-    gNowNs += 1000000000ull;
+    gNowNs += 1000000000ull; // start 10 s hold
     sheng_thermal_sample();
     sheng_thermal_level_tick();
     assert(sheng_thermal_pressure_level == THERMAL_LEVEL_NOMINAL);
-    assert(gIopmEvents.back().val == 0u);
+    assert(gIopmEvents.size() == 5 && gIopmEvents.back().val == 110u);
+
+    gNowNs += 9000000000ull; // +9 s: still held
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(gIopmEvents.size() == 5 && gIopmEvents.back().val == 110u);
+
+    gNowNs += 1000000000ull; // +10 s: clears to IOPM Normal (0)
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_NOMINAL);
+    assert(gIopmEvents.size() == 6 && gIopmEvents.back().val == 0u);
 
     delete gLock;
     gLock = nullptr;
-    std::printf("PASS: thermal_level_production_cpp (IOPMrootDomain + kIOPMOverTemp + sleeping gate)\n");
+    std::printf("PASS: thermal_level_production_cpp (IOPMrootDomain + 10s hold + kIOPMOverTemp + sleeping gate)\n");
     return 0;
 }
 """

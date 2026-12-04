@@ -278,15 +278,17 @@ static inline int32_t thermal_level_charger_from_stats(int32_t chg_level)
     return chg_level >= 0 ? chg_level : THERMAL_NONE;
 }
 
-/* Map OSThermalPressureLevel (0..4) to IOPM.h kIOPMThermalLevel* values for kIOPMThermalLevelWarningKey. */
+/* Map OSThermalPressureLevel (0..4) to IOPM.h kIOPMThermalLevel* values for kIOPMThermalLevelWarningKey.
+ * Nominal/Moderate/Heavy stay at kIOPMThermalLevelNormal (0) so quiet mTPL + CPU/GPU derating run without
+ * triggering ThermalTrap.app popups; only Trapping (3) and Sleeping (4) raise IOPM thermal warnings. */
 static inline uint32_t thermal_level_iopm_warning(unsigned level)
 {
     switch (level) {
     case THERMAL_LEVEL_NOMINAL:  return 0u;   /* kIOPMThermalLevelNormal */
-    case THERMAL_LEVEL_MODERATE: return 5u;   /* kIOPMThermalLevelDanger */
-    case THERMAL_LEVEL_HEAVY:    return 100u; /* kIOPMThermalLevelWarning */
-    case THERMAL_LEVEL_TRAPPING: return 110u; /* kIOPMThermalLevelTrap */
-    case THERMAL_LEVEL_SLEEPING: return 10u;  /* kIOPMThermalLevelCritical */
+    case THERMAL_LEVEL_MODERATE: return 0u;   /* kIOPMThermalLevelNormal (quiet mTPL/derating only) */
+    case THERMAL_LEVEL_HEAVY:    return 0u;   /* kIOPMThermalLevelNormal (quiet mTPL/derating only) */
+    case THERMAL_LEVEL_TRAPPING: return 100u; /* kIOPMThermalLevelWarning */
+    case THERMAL_LEVEL_SLEEPING: return 110u; /* kIOPMThermalLevelTrap (alongside kIOPMOverTemp) */
     default:                     return 0u;
     }
 }

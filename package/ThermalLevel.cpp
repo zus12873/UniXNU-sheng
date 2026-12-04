@@ -65,24 +65,64 @@ thermal_level_ext_state gExt;
 thermal_level_use gUse;
 uint64_t gLastAbs, gMinIntervalAbs;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-volatile int32_t gIopmNotifiedLevel = -1;
+constexpr uint64_t kIopmClearHoldNs = 10ull * NSEC_PER_SEC;
+int32_t gIopmNotifiedVal = -1;
+bool gIopmClearPending = false;
+uint64_t gIopmClearSinceNs = 0;
 volatile uint32_t gOverTempSent = 0;
 #endif
 
 void notifyThermalRootDomain(unsigned level) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     IOPMrootDomain *root = IOService::getPMRootDomain();
-    if (!root) return;
-    const int32_t target = static_cast<int32_t>(level);
-    if (__atomic_load_n(&gIopmNotifiedLevel, __ATOMIC_ACQUIRE) != target) {
-        const uint32_t iopmVal = thermal_level_iopm_warning(level);
+    if (!root || !gLock) return;
+    const uint32_t rawIopm = thermal_level_iopm_warning(level);
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+
+    bool shouldNotify = false;
+    uint32_t notifyVal = 0;
+    int32_t prevVal = -1;
+    IOLockLock(gLock);
+    prevVal = gIopmNotifiedVal;
+    uint32_t effectiveVal = rawIopm;
+    if (rawIopm > 0u) {
+        gIopmClearPending = false;
+        gIopmClearSinceNs = 0;
+    } else if (prevVal > 0) {
+        if (!gIopmClearPending) {
+            gIopmClearPending = true;
+            gIopmClearSinceNs = nowNs;
+            effectiveVal = static_cast<uint32_t>(prevVal);
+        } else if (nowNs >= gIopmClearSinceNs && (nowNs - gIopmClearSinceNs) >= kIopmClearHoldNs) {
+            gIopmClearPending = false;
+            gIopmClearSinceNs = 0;
+            effectiveVal = 0u;
+        } else {
+            effectiveVal = static_cast<uint32_t>(prevVal);
+        }
+    } else {
+        gIopmClearPending = false;
+        gIopmClearSinceNs = 0;
+    }
+    if (static_cast<int32_t>(effectiveVal) != prevVal) {
+        shouldNotify = true;
+        notifyVal = effectiveVal;
+        gIopmNotifiedVal = static_cast<int32_t>(effectiveVal);
+    }
+    IOLockUnlock(gLock);
+
+    if (shouldNotify) {
         const OSSymbol *event = OSSymbol::withCString(kIOPMThermalLevelWarningKey);
         if (event) {
-            root->systemPowerEventOccurred(event, iopmVal);
+            root->systemPowerEventOccurred(event, notifyVal);
             event->release();
-            __atomic_store_n(&gIopmNotifiedLevel, target, __ATOMIC_RELEASE);
             IOLog("sheng thermal: pressure level %u (%s) -> iopm %u\n", level,
-                  level < 5 ? thermal_level_name[level] : "?", iopmVal);
+                  level < 5 ? thermal_level_name[level] : "?", notifyVal);
+        } else {
+            IOLockLock(gLock);
+            if (gIopmNotifiedVal == static_cast<int32_t>(notifyVal)) gIopmNotifiedVal = prevVal;
+            IOLockUnlock(gLock);
         }
     }
     if (level == THERMAL_LEVEL_SLEEPING) {
@@ -239,6 +279,12 @@ extern "C" void sheng_thermal_level_probe(void) {
     if (mode != 1 || native_thermal_level_state) return;
     thermal_level_init(&gLevel);
     thermal_level_ext_init(&gExt);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    gIopmNotifiedVal = -1;
+    gIopmClearPending = false;
+    gIopmClearSinceNs = 0;
+    __atomic_store_n(&gOverTempSent, 0u, __ATOMIC_RELEASE);
+#endif
     __atomic_store_n(&sheng_thermal_pressure_level, THERMAL_LEVEL_NOMINAL, __ATOMIC_RELEASE);
     // Without readings there is nothing to say: the level stays unwritten, as without this file.
     if (!sheng_thermal_sample || !&native_thermal_info[0] || !&native_thermal_now[0] || (native_thermal_info[0] != 1 && native_thermal_info[0] != 2)) {
