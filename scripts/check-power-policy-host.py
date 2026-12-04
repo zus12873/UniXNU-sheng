@@ -268,8 +268,9 @@ static unsigned checks;
 
 int main() {
     IOPMrootDomain root;
-    // Pre-seed one initial setting before probe to verify copyPMSetting sync.
+    // Pre-seed initial settings before probe to verify copyPMSetting syncs registered keys only.
     root.initialSettings[kIOPMSettingWakeOnACChangeKey] = 0u;
+    root.initialSettings[kIOPMSettingSleepOnPowerButtonKey] = 0u;
     IOService::mockRoot = &root;
 
     CHECK(sheng_power_mode == SHENG_PM_AUTO);
@@ -283,16 +284,16 @@ int main() {
     // Second probe call must be idempotent.
     const size_t keyCount = root.registeredKeys.size();
     sheng_power_policy_probe();
-    CHECK(root.registeredKeys.size() == keyCount && keyCount == 6);
+    CHECK(root.registeredKeys.size() == keyCount && keyCount == 5);
     CHECK(root.registeredSources == (kIOPMSupportedOnAC | kIOPMSupportedOnBatt));
     std::set<std::string> keys(root.registeredKeys.begin(), root.registeredKeys.end());
-    CHECK(keys.count(kIOPMSettingSleepOnPowerButtonKey) == 1);
+    CHECK(keys.count(kIOPMSettingSleepOnPowerButtonKey) == 0);
     CHECK(keys.count(kIOPMSettingWakeOnClamshellKey) == 1);
     CHECK(keys.count(kIOPMSettingWakeOnACChangeKey) == 1);
     CHECK(keys.count(kIOPMSettingDisplaySleepUsesDimKey) == 1);
     CHECK(keys.count(kIOPMSettingSilentRunningKey) == 1);
     CHECK(keys.count(kIOPMSettingProModeControl) == 1);
-    // Pre-seeded Wake On AC Change = 0 took effect during probe.
+    // Pre-seeded Wake On AC Change = 0 took effect during probe; unregistered Sleep On Power Button = 0 did not.
     CHECK((sheng_pm_settings_mask & SHENG_PM_BIT_WAKE_ON_AC) == 0u);
     CHECK((sheng_pm_settings_mask & SHENG_PM_BIT_SLEEP_ON_PWR_BTN) != 0u);
 
@@ -310,8 +311,11 @@ int main() {
     OSNumber n0(0), n1(1);
     OSBoolean bFalse(false), bTrue(true);
     OSObject unknown;
+    // Sleep On Power Button is unregistered, so dispatching 0 must leave bit 0 set and ignore the callback.
+    const int32_t cbBefore = sheng_power_policy_stats[1];
     root.dispatch(kIOPMSettingSleepOnPowerButtonKey, &n0);
-    CHECK((sheng_pm_settings_mask & SHENG_PM_BIT_SLEEP_ON_PWR_BTN) == 0u);
+    CHECK((sheng_pm_settings_mask & SHENG_PM_BIT_SLEEP_ON_PWR_BTN) != 0u);
+    CHECK(sheng_power_policy_stats[1] == cbBefore);
     root.dispatch(kIOPMSettingWakeOnClamshellKey, &bFalse);
     CHECK((sheng_pm_settings_mask & SHENG_PM_BIT_WAKE_ON_CLAMSHELL) == 0u);
     root.dispatch(kIOPMSettingWakeOnACChangeKey, &bTrue);
@@ -426,5 +430,14 @@ for marker in ("'ShengPowerPolicy'", "'ShengPowerPolicy.cpp'", "'ShengPowerPolic
                "'ShengLed'", "'ShengLed.cpp'", "'ShengLed.h'"):
     if marker not in builder_src:
         raise SystemExit(f'FAIL: build-gop-legacy-display-27.py missing {marker}')
+
+# Verify ButtonProbe.cpp unconditionally stretches short power-button taps to 420 ms on macOS.
+button_src = (PACKAGE / 'ButtonProbe.cpp').read_text()
+for marker in ('420ull * NSEC_PER_MSEC', 'powerHoldUntil = nowAbs + powerHoldDelta;'):
+    if marker not in button_src:
+        raise SystemExit(f'FAIL: ButtonProbe.cpp missing {marker!r}')
+for forbidden in ('sheng_power_should_hold_power_btn', 'SHENG_PM_BIT_SLEEP_ON_PWR_BTN', 'ShengPowerPolicy.h'):
+    if forbidden in button_src:
+        raise SystemExit(f'FAIL: ButtonProbe.cpp must NOT gate power-button hold on {forbidden!r}')
 
 print('PASS: power policy host tests')

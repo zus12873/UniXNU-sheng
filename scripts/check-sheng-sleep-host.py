@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory() as tmp:
         raise SystemExit('FAIL: sheng sleep host tests')
     print(result.stdout.strip())
 
-    # Policy integration checks: WakeOnClamshell gating, SleepOnPowerButton gating, and sleep quiesce hook ordering.
+    # Policy integration checks: WakeOnClamshell gating, sleep quiesce hook ordering, and unconditional 420 ms power-button hold.
     policy_test = Path(tmp) / 'sleep_policy_host.c'
     policy_test.write_text(r'''
 #include <stdio.h>
@@ -43,7 +43,7 @@ int main(void)
     const uint32_t maskedOpen = sheng_power_lid_sleep_cfg(saved, armedOpen, SHENG_SLEEP_INTR_ENABLE, noLidWake);
     CHECK((maskedClosed & SHENG_SLEEP_INTR_ENABLE) == 0u && (maskedClosed | SHENG_SLEEP_INTR_ENABLE) == saved);
     CHECK((maskedOpen & SHENG_SLEEP_INTR_ENABLE) == 0u && (maskedOpen | SHENG_SLEEP_INTR_ENABLE) == saved);
-    // SleepOnPowerButton gating for ButtonProbe short-tap stretch.
+    // Pure helper checks for SHENG_PM_BIT_SLEEP_ON_PWR_BTN (kept set in default mask; ButtonProbe stretches unconditionally).
     CHECK(sheng_power_should_hold_power_btn(SHENG_PM_SETTINGS_DEFAULT));
     CHECK(!sheng_power_should_hold_power_btn(SHENG_PM_SETTINGS_DEFAULT & ~SHENG_PM_BIT_SLEEP_ON_PWR_BTN));
     printf("%u policy checks\n", checks);
@@ -69,6 +69,10 @@ for marker in ('sheng_power_policy_probe', 'sheng_power_lid_sleep_cfg', 'SHENG_P
     if marker not in sleep_src:
         raise SystemExit(f'FAIL: ShengSleep.cpp lacks {marker!r}')
 button_src = (PACKAGE / 'ButtonProbe.cpp').read_text()
-if 'sheng_power_should_hold_power_btn' not in button_src:
-    raise SystemExit('FAIL: ButtonProbe.cpp lacks sheng_power_should_hold_power_btn')
+for marker in ('420ull * NSEC_PER_MSEC', 'powerHoldUntil = nowAbs + powerHoldDelta;'):
+    if marker not in button_src:
+        raise SystemExit(f'FAIL: ButtonProbe.cpp lacks {marker!r}')
+for forbidden in ('sheng_power_should_hold_power_btn', 'SHENG_PM_BIT_SLEEP_ON_PWR_BTN', 'ShengPowerPolicy.h'):
+    if forbidden in button_src:
+        raise SystemExit(f'FAIL: ButtonProbe.cpp must not gate 420 ms hold on {forbidden!r}')
 print('PASS: sheng sleep host tests')

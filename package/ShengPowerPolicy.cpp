@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Centralized macOS power-policy controller for sheng. Registers with IOPMrootDomain for standard
-// PM settings (power button sleep, clamshell wake, AC wake, display dim, SilentRunning, ProMode),
+// PM settings (clamshell wake, AC wake, display dim, SilentRunning, ProMode),
 // maintains shared atomic policy state consumed by board drivers, and bridges root-only sysctls.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
@@ -37,8 +37,9 @@ struct SettingEntry {
     uint32_t bit;
 };
 
+// Portable macOS loginwindow manages PBSleepsMachine directly; powerd clears
+// Sleep On Power Button on IOPMrootDomain on Apple Silicon portables, so leave it unregistered.
 static const SettingEntry kEntries[] __attribute__((section("__DATA_CONST,__const"))) = {
-    {kIOPMSettingSleepOnPowerButtonKey, SHENG_PM_BIT_SLEEP_ON_PWR_BTN},
     {kIOPMSettingWakeOnClamshellKey, SHENG_PM_BIT_WAKE_ON_CLAMSHELL},
     {kIOPMSettingWakeOnACChangeKey, SHENG_PM_BIT_WAKE_ON_AC},
     {kIOPMSettingDisplaySleepUsesDimKey, SHENG_PM_BIT_DISPLAY_DIM},
