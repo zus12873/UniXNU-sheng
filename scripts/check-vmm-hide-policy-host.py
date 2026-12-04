@@ -17,12 +17,13 @@ PACKAGE = ROOT / 'package'
 PATCH = (ROOT.parent / 'UniXNU' / 'profiles' / 'os' / 'macos-27.3-26C5035r' / 'patches' / 'xnu-12377'
          / 'macos-vmm-present-proc-filter.patch')
 
-# Processes the list must keep: the Apple ID, FairPlay, push/IDS/iMessage, AirPlay and Continuity daemons, and
-# ControlCenter, whose AirPlayReceiverKit refuses to start the receiver while kern.hv_vmm_present reads 1.
+# Processes the list must keep: the Apple ID, FairPlay, push/IDS/iMessage, AirPlay and Continuity daemons,
+# ControlCenter (whose AirPlayReceiverKit refuses to start the receiver while kern.hv_vmm_present reads 1), and
+# wifip2pd (which rejects all XPC clients for AWDL/AirDrop while kern.hv_vmm_present reads 1).
 REQUIRED = ('adid', 'fairplayd', 'fairplaydeviceidentityd', 'akd', 'corebrightnessd', 'apsd', 'identityservicesd',
-            'imagent', 'AirPlayXPCHelper', 'AirPlayUIAgent', 'sharingd', 'rapportd', 'ControlCenter')
+            'imagent', 'AirPlayXPCHelper', 'AirPlayUIAgent', 'sharingd', 'rapportd', 'ControlCenter', 'wifip2pd')
 # Readers that must keep seeing the virtual machine (AMFI reads the device tree; these read the sysctl).
-NOT_HIDDEN = ('WindowServer', 'watchdogd', 'launchd', 'ControlCenterHelper', 'Control', 'AirPlay Receiver')
+NOT_HIDDEN = ('WindowServer', 'watchdogd', 'launchd', 'ControlCenterHelper', 'Control', 'AirPlay Receiver', 'wifip2p')
 
 
 def kernel_matcher() -> str | None:
@@ -91,6 +92,8 @@ int main(void) {
     assert(!native_vmm_present_hidden_in_list(kept, ""));
     assert(!native_vmm_present_hidden_in_list("0", "ControlCenter"));
     assert(!native_vmm_present_hidden_in_list("none", "ControlCenter"));
+    assert(!native_vmm_present_hidden_in_list("0", "wifip2pd"));
+    assert(!native_vmm_present_hidden_in_list("none", "wifip2pd"));
 #endif
     printf("vmm-hide: %zu of 255 bytes\n", len);
 #else
@@ -108,7 +111,7 @@ int main(void) {
             subprocess.run([str(test_bin)], check=True, timeout=15)
 
     where = 'kernel matcher from the UniXNU patch' if matcher else 'no UniXNU checkout beside this one: kernel matcher not run'
-    print(f'PASS: macOS vmm-hide has {len(names)} names in {len(value)} of 255 bytes, includes ControlCenter, '
+    print(f'PASS: macOS vmm-hide has {len(names)} names in {len(value)} of 255 bytes, includes ControlCenter and wifip2pd, '
           f'none longer than 32 bytes, no spaces; iPadOS has none ({where})')
 
 
