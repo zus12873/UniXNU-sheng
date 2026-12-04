@@ -505,21 +505,33 @@ int main() {
   CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SYNC_CHANSEQ, &val, &len, buf, sizeof(buf)) == 0);
   CHECK(drv.st.chanseq[0] == 6u && drv.st.chanseq[4] == 44u && drv.st.chanseq[8] == 149u);
 
-  // 7. Corrected 26C5035r IOCTLs: SERVICE_PARAMS (119, 44 B), PEER_SVC_REQ (120),
+  // 7. Corrected 26C5035r IOCTLs: SERVICE_PARAMS (119, 44 B -> encoded 0x06 TLV), PEER_SVC_REQ (120),
   //    OOB_REQ (149) / OOB_AUTO_REQ (225) / OOB_SEC_PAYLOAD (342), SYNC_TEMPLATE (151),
   //    AWDL_ADVERTISERS (229, 44 B), USERSPACE_P2P_OPTIONS (389), UPDATE_SVC_COUNT (395),
   //    MI_BITMAP (416), CONFIG (432), MAC_IN_USE (495), WOW_LPAS (496), VIRTUAL_IF_STATE (503).
   memset(buf, 0, 44);
   memcpy(buf, &ver1, 4);
-  buf[4] = 0x55u;
+  uint16_t sp_sui = 0x1255u;
+  uint32_t sp_mask = 0x00000005u; /* bits 0 and 2 -> 2 value bytes -> 14 B 0x06 TLV */
+  memcpy(buf + 4, &sp_sui, 2);
+  memcpy(buf + 8, &sp_mask, 4);
+  buf[12] = 0xa1u;
+  buf[14] = 0xc3u;
   len = 44;
   CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SERVICE_PARAMS, &val, &len, buf, sizeof(buf)) == 0);
+  /* Verify IOCTL 119 immediately encodes & forwards exact 26C5035r 0x06 ServiceParams TLV! */
+  CHECK(drv.last_service_tlvs.size() == 14u);
+  CHECK(drv.last_service_tlvs[0] == 0x06u && drv.last_service_tlvs[1] == 11u && drv.last_service_tlvs[2] == 0u);
+  CHECK(drv.last_service_tlvs[6] == 0x55u && drv.last_service_tlvs[7] == 0x12u);
+  CHECK(drv.last_service_tlvs[8] == 0x05u && drv.last_service_tlvs[12] == 0xa1u && drv.last_service_tlvs[13] == 0xc3u);
   memset(buf, 0, 44);
   len = 44;
   CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_SERVICE_PARAMS, &val, &len, buf, sizeof(buf)) == 0);
-  CHECK(len == 44u && buf[4] == 0x55u);
+  CHECK(len == 44u && buf[4] == 0x55u && buf[5] == 0x12u);
 
-  // PEER_SVC_REQ (120): local 0x01 Service Request + 0x02 Service Response -> set_service_tlvs + tx_action + dedup + delete.
+  // PEER_SVC_REQ (120): local 0x01 Service Request + 0x02 Service Response -> combined 0x06 + 0x01/0x02 set_service_tlvs,
+  // 2048 B multi-daemon non-truncation (mDNS + rapportd + _airdrop._tcp = 858 B > old 512 B cap!),
+  // unicast peer tx_action (freq=0u), dedup & delete.
   {
     const uint8_t tlv1[] = { 0x01u, 0x04u, 0x00u, 0xdeu, 0xadu, 0xbeu, 0xefu };
     const uint8_t tlv2[] = { 0x02u, 0x03u, 0x00u, 0x11u, 0x22u, 0x33u };
@@ -533,38 +545,59 @@ int main() {
     int tx0 = drv.tx_action_calls, svc0 = drv.set_service_tlvs_calls;
     CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_SVC_REQ, &val, &len, buf, sizeof(buf)) == 0);
     CHECK(st.active_service_count == 2u && st.service_tlvs_len == dlen);
-    CHECK(drv.set_service_tlvs_calls == svc0 + 1 && drv.last_service_tlvs.size() == dlen);
-    CHECK(drv.tx_action_calls == tx0 + 1 && drv.last_tx_body.size() == 16u + dlen);
-    CHECK(drv.last_tx_body[0] == 0x7fu && drv.last_tx_body[1] == 0x00u && drv.last_tx_body[2] == 0x17u &&
-          drv.last_tx_body[3] == 0xf2u && drv.last_tx_body[4] == 0x08u && drv.last_tx_body[5] == 0x10u);
-    const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
-    CHECK(memcmp(drv.last_tx_dst, bcast, 6) == 0 && drv.last_tx_freq == 5745u);
+    /* Combined set_service_tlvs carries 14 B 0x06 ServiceParams + 13 B 0x01/0x02 = 27 B! */
+    CHECK(drv.set_service_tlvs_calls == svc0 + 1 && drv.last_service_tlvs.size() == 14u + dlen);
+    CHECK(drv.last_service_tlvs[0] == 0x06u && drv.last_service_tlvs[14] == 0x01u);
+    /* Local records are carried on scheduled PSF/MIF (no bare ch-44-pinned tx_action). */
+    CHECK(drv.tx_action_calls == tx0);
 
     // Duplicate add must deduplicate without growing service_tlvs_len.
     CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_SVC_REQ, &val, &len, buf, sizeof(buf)) == 0);
     CHECK(st.active_service_count == 2u && st.service_tlvs_len == dlen);
 
-    // Unicast service request to specific peer sends to peer MAC without altering broadcast list.
+    // Unicast service request to specific peer sends via tx_action with freq=0u (any active social ROC).
     const uint8_t unicast_peer[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
     memcpy(buf + 4, unicast_peer, 6);
     CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_SVC_REQ, &val, &len, buf, sizeof(buf)) == 0);
-    CHECK(memcmp(drv.last_tx_dst, unicast_peer, 6) == 0 && st.active_service_count == 2u);
+    CHECK(drv.tx_action_calls == tx0 + 1 && drv.last_tx_body.size() == 16u + dlen);
+    CHECK(drv.last_tx_body[0] == 0x7fu && drv.last_tx_body[1] == 0x00u && drv.last_tx_body[2] == 0x17u &&
+          drv.last_tx_body[3] == 0xf2u && drv.last_tx_body[4] == 0x08u && drv.last_tx_body[5] == 0x10u);
+    CHECK(memcmp(drv.last_tx_dst, unicast_peer, 6) == 0 && drv.last_tx_freq == 0u && st.active_service_count == 2u);
 
-    // Delete tlv1 only -> tlv2 remains; then delete all (delete_request=1, data_len=0).
+    // cd88n regression: push 478 B of rapportd/mDNS TLVs followed by 293 B of _airdrop._tcp TLVs -> ZERO truncation!
+    const uint16_t rec_lens[] = { 38u, 37u, 81u, 49u, 43u, 144u, 86u, 55u, 140u, 98u };
+    size_t expected_extra = 0u;
+    for (size_t idx = 0; idx < sizeof(rec_lens) / sizeof(rec_lens[0]); idx++) {
+      uint16_t rlen = rec_lens[idx];
+      uint16_t vlen = (uint16_t)(rlen - 3u);
+      memset(buf, 0, 20u + rlen);
+      memcpy(buf, &ver1, 4);
+      memcpy(buf + 16, &rlen, 2);
+      buf[20] = 0x02u;
+      memcpy(buf + 21, &vlen, 2);
+      buf[23] = (uint8_t)(0x80u + idx);
+      memset(buf + 24, (uint8_t)(0x30u + idx), (size_t)vlen - 1u);
+      len = 20u + rlen;
+      CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_SVC_REQ, &val, &len, buf, sizeof(buf)) == 0);
+      expected_extra += rlen;
+    }
+    CHECK(st.active_service_count == 12u && st.service_tlvs_len == dlen + expected_extra);
+    CHECK(drv.last_service_tlvs.size() == 14u + dlen + expected_extra);
+
+    // Clear all local services (delete_request=1, data_len=0) & clear SERVICE_PARAMS bitmask.
     memset(buf, 0, 64);
     memcpy(buf, &ver1, 4);
     buf[10] = 1u;
-    uint16_t d1 = sizeof(tlv1);
-    memcpy(buf + 16, &d1, 2);
-    memcpy(buf + 20, tlv1, sizeof(tlv1));
-    len = 20u + d1;
-    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_SVC_REQ, &val, &len, buf, sizeof(buf)) == 0);
-    CHECK(st.active_service_count == 1u && st.service_tlvs_len == sizeof(tlv2));
     uint16_t d0 = 0u;
     memcpy(buf + 16, &d0, 2);
     len = 20u;
     CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_SVC_REQ, &val, &len, buf, sizeof(buf)) == 0);
-    CHECK(st.active_service_count == 0u && st.service_tlvs_len == 0u && drv.last_service_tlvs.empty());
+    CHECK(st.active_service_count == 0u && st.service_tlvs_len == 0u);
+    memset(buf, 0, 44);
+    memcpy(buf, &ver1, 4);
+    len = 44u;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SERVICE_PARAMS, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(drv.last_service_tlvs.empty());
   }
 
   // OOB_REQ (149) / OOB_AUTO_REQ (225) / OOB_SEC_PAYLOAD (342): routes embedded AWDL Action Frame via tx_action.

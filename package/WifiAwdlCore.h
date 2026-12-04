@@ -63,7 +63,7 @@ static const uint8_t kShengAwdlBssid[6] SHENG_AWDL_DC = { 0x00u, 0x25u, 0x00u, 0
 
 #define SHENG_AWDL_TRAFFIC_SLOTS            16u
 #define SHENG_AWDL_TRAFFIC_NAME_MAX         48u
-#define SHENG_AWDL_SERVICE_TLVS_MAX         512u
+#define SHENG_AWDL_SERVICE_TLVS_MAX         2048u
 #define SHENG_AWDL_SYNC_TEMPLATE_MAX        512u
 #define SHENG_AWDL_ADVERTISERS_MAX          8u
 
@@ -476,6 +476,7 @@ struct sheng_awdl_ioctl_state {
   uint8_t sync_template[SHENG_AWDL_SYNC_TEMPLATE_MAX];
   uint16_t service_tlvs_len;
   uint8_t service_tlvs[SHENG_AWDL_SERVICE_TLVS_MAX];
+  uint8_t service_tlvs_scratch[SHENG_AWDL_SERVICE_TLVS_MAX];
   uint16_t service_params_len;
   uint8_t service_params[SHENG_AWDL_SERVICE_PARAMS_BYTES];
   uint8_t advertisers[SHENG_AWDL_ADVERTISERS_MAX][6];
@@ -564,6 +565,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_clear_traffic_and_services(str
   if (clear_services) {
     st->service_tlvs_len = 0u;
     st->active_service_count = 0u;
+    st->service_params_len = 0u;
     if (ops && ops->set_service_tlvs) (void)ops->set_service_tlvs(ops->ctx, NULL, 0u);
   }
 }
@@ -626,6 +628,85 @@ static inline uint32_t sheng_awdl_count_tlvs(const uint8_t *buf, size_t len) {
   return count;
 }
 
+/* Encode 26C5035r IOCTL 119 (apple80211_service_parameters: +0x04 sui u16,
+ * +0x08 bitmask u32, +0x0c values[32]) into the exact wire 0x06 ServiceParams
+ * TLV (buildServiceParamTlv: 12..44 B). Returns encoded length or 0 if unset. */
+static inline SHENG_AWDL_NOINLINE size_t sheng_awdl_encode_service_params_tlv(
+    const struct sheng_awdl_ioctl_state *st, uint8_t out[44], uint32_t *out_bitmask) {
+  if (!st || !out || st->service_params_len < 12u) return 0u;
+  uint16_t sui = 0u;
+  uint32_t bitmask = 0u;
+  memcpy(&sui, st->service_params + 4u, 2u);
+  memcpy(&bitmask, st->service_params + 8u, 4u);
+  if (out_bitmask) *out_bitmask = bitmask;
+  size_t avail_vals = st->service_params_len > 12u ? (size_t)(st->service_params_len - 12u) : 0u;
+  if (avail_vals > 32u) avail_vals = 32u;
+
+  out[0] = 0x06u;
+  out[3] = 0u;
+  out[4] = 0u;
+  out[5] = 0u;
+  out[6] = (uint8_t)(sui & 0xffu);
+  out[7] = (uint8_t)((sui >> 8) & 0xffu);
+  out[8] = (uint8_t)(bitmask & 0xffu);
+  out[9] = (uint8_t)((bitmask >> 8) & 0xffu);
+  out[10] = (uint8_t)((bitmask >> 16) & 0xffu);
+  out[11] = (uint8_t)((bitmask >> 24) & 0xffu);
+  size_t nvals = 0u;
+  for (unsigned i = 0u; i < 32u; i++) {
+    if ((bitmask >> i) & 1u) {
+      out[12u + nvals++] = (i < avail_vals) ? st->service_params[12u + i] : 0u;
+    }
+  }
+  uint16_t vlen = (uint16_t)(9u + nvals);
+  out[1] = (uint8_t)(vlen & 0xffu);
+  out[2] = (uint8_t)((vlen >> 8) & 0xffu);
+  return 12u + nvals;
+}
+
+static inline int sheng_awdl_tlvs_has_type(const uint8_t *buf, size_t len, uint8_t target) {
+  size_t off = 0u;
+  while (off + 3u <= len) {
+    uint8_t tt = buf[off];
+    uint16_t tl = (uint16_t)((uint16_t)buf[off + 1u] | ((uint16_t)buf[off + 2u] << 8));
+    if (off + 3u + tl > len) break;
+    if (tt == target) return 1;
+    off += 3u + tl;
+  }
+  return 0;
+}
+
+/* Combine IOCTL 119 0x06 ServiceParams TLV + IOCTL 120 0x01/0x02 Service TLVs
+ * in st->service_tlvs_scratch (zero kernel stack usage) and push to Ath12kWifi. */
+static inline SHENG_AWDL_NOINLINE void sheng_awdl_push_service_tlvs(
+    struct sheng_awdl_ioctl_state *st, const struct sheng_awdl_ops *ops) {
+  if (!st || !ops || !ops->set_service_tlvs) return;
+  size_t total = 0u;
+  uint8_t sp_tlv[44];
+  uint32_t sp_mask = 0u;
+  size_t sp_len = sheng_awdl_encode_service_params_tlv(st, sp_tlv, &sp_mask);
+  int include_sp = (sp_len > 0u &&
+                    (sp_mask != 0u || st->service_tlvs_len > 0u) &&
+                    !sheng_awdl_tlvs_has_type(st->service_tlvs, st->service_tlvs_len, 0x06u));
+  if (include_sp && total + sp_len <= sizeof(st->service_tlvs_scratch)) {
+    memcpy(st->service_tlvs_scratch + total, sp_tlv, sp_len);
+    total += sp_len;
+  }
+  size_t cur = 0u;
+  while (cur + 3u <= st->service_tlvs_len) {
+    uint16_t clen = (uint16_t)((uint16_t)st->service_tlvs[cur + 1u] |
+                               ((uint16_t)st->service_tlvs[cur + 2u] << 8));
+    size_t rlen = 3u + (size_t)clen;
+    if (cur + rlen > st->service_tlvs_len) break;
+    if (total + rlen <= sizeof(st->service_tlvs_scratch)) {
+      memcpy(st->service_tlvs_scratch + total, st->service_tlvs + cur, rlen);
+      total += rlen;
+    }
+    cur += rlen;
+  }
+  (void)ops->set_service_tlvs(ops->ctx, total ? st->service_tlvs_scratch : NULL, total);
+}
+
 /* Add or remove raw [u8 type, u16le len, val[len]] service TLVs in st->service_tlvs
  * with exact deduplication so repeated AirDrop advertise/browse refreshes never overflow. */
 static inline SHENG_AWDL_NOINLINE void sheng_awdl_service_tlvs_apply(struct sheng_awdl_ioctl_state *st,
@@ -644,8 +725,9 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_service_tlvs_apply(struct shen
     if (off + rec_len > data_len) break;
     const uint8_t *rec = data + off;
 
-    /* Rebuild into a temporary buffer, dropping any exact duplicate of `rec`. */
-    uint8_t next[SHENG_AWDL_SERVICE_TLVS_MAX];
+    /* Rebuild into st->service_tlvs_scratch (zero stack usage), dropping duplicates of `rec`. */
+    uint8_t *next = st->service_tlvs_scratch;
+    size_t next_cap = sizeof(st->service_tlvs_scratch);
     size_t next_len = 0u;
     size_t cur = 0u;
     while (cur + 3u <= st->service_tlvs_len) {
@@ -654,7 +736,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_service_tlvs_apply(struct shen
       size_t crec_len = 3u + (size_t)clen;
       if (cur + crec_len > st->service_tlvs_len) break;
       int same = (crec_len == rec_len && memcmp(st->service_tlvs + cur, rec, rec_len) == 0);
-      if (!same && next_len + crec_len <= sizeof(next)) {
+      if (!same && next_len + crec_len <= next_cap) {
         memcpy(next + next_len, st->service_tlvs + cur, crec_len);
         next_len += crec_len;
       }
@@ -662,7 +744,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_service_tlvs_apply(struct shen
     }
 
     if (!is_delete && (ttype == 0x01u || ttype == 0x02u || ttype == 0x06u)) {
-      if (next_len + rec_len <= sizeof(next)) {
+      if (next_len + rec_len <= next_cap) {
         memcpy(next + next_len, rec, rec_len);
         next_len += rec_len;
       }
@@ -774,8 +856,8 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_sync_hardware(struct sheng_awd
    * (0=AUTO, 1=MANUAL, 2=SUSPENDED) separate from the driver enable flag. */
   uint32_t drv_mode = want ? 1u : 0u;
   if (ops->configure) ops->configure(ops->ctx, want, drv_mode, st->mac);
-  if (want && st->service_tlvs_len > 0u && ops->set_service_tlvs) {
-    (void)ops->set_service_tlvs(ops->ctx, st->service_tlvs, st->service_tlvs_len);
+  if (want && (st->service_tlvs_len > 0u || st->service_params_len >= 12u)) {
+    sheng_awdl_push_service_tlvs(st, ops);
   }
   if (ops->wake_worker) ops->wake_worker(ops->ctx);
   if (ops->set_link) ops->set_link(ops->ctx, want);
@@ -1074,6 +1156,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
       size_t take = len < sizeof(st->service_params) ? len : sizeof(st->service_params);
       memcpy(st->service_params, buf, take);
       st->service_params_len = (uint16_t)take;
+      sheng_awdl_push_service_tlvs(st, ops);
       if (ops->wake_worker) ops->wake_worker(ops->ctx);
       return 0;
     }
@@ -1094,25 +1177,21 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
 
       if (is_local || is_delete) {
         sheng_awdl_service_tlvs_apply(st, tlv_data, data_len, is_delete);
-        if (ops->set_service_tlvs) {
-          (void)ops->set_service_tlvs(ops->ctx,
-                                      st->service_tlvs_len ? st->service_tlvs : NULL,
-                                      st->service_tlvs_len);
-        }
+        sheng_awdl_push_service_tlvs(st, ops);
       }
       sheng_awdl_sync_hardware(st, ops);
 
-      /* Also transmit an immediate AWDL Action Frame carrying the service TLVs
-       * when adding a service request/response so peers discover us promptly. */
-      if (!is_delete && data_len >= 3u && data_len <= SHENG_AWDL_SERVICE_TLVS_MAX && ops->tx_action) {
-        static const uint8_t kBcast[6] SHENG_AWDL_DC = { 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu };
-        uint8_t af[16u + SHENG_AWDL_SERVICE_TLVS_MAX];
+      /* Forward unicast peer service requests immediately (freq=0u -> next active social ROC)
+       * using st->service_tlvs_scratch (zero stack usage); local service records are broadcast
+       * with full Sync/Election/DataPathState/ServiceParams headers on scheduled PSF/MIF frames. */
+      if (!is_delete && !is_local && data_len >= 3u &&
+          (size_t)data_len <= sizeof(st->service_tlvs_scratch) - 16u && ops->tx_action) {
+        uint8_t *af = st->service_tlvs_scratch;
         memset(af, 0, 16u);
         af[0] = 0x7fu; af[1] = 0x00u; af[2] = 0x17u; af[3] = 0xf2u;
         af[4] = 0x08u; af[5] = 0x10u; af[6] = 0x03u; af[7] = 0x00u;
         memcpy(af + 16u, tlv_data, data_len);
-        (void)ops->tx_action(ops->ctx, is_local ? kBcast : peer,
-                             sheng_awdl_default_tx_freq(st), af, 16u + (size_t)data_len);
+        (void)ops->tx_action(ops->ctx, peer, 0u, af, 16u + (size_t)data_len);
         if (ops->wake_worker) ops->wake_worker(ops->ctx);
       }
       return 0;
@@ -1163,7 +1242,8 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         /* If template contains embedded service TLVs (0x01/0x02/0x06) and no explicit
          * IOCTL 120 service list is active, extract & push them to Ath12kWifi. */
         if (st->active_service_count == 0u && ops->set_service_tlvs) {
-          uint8_t extracted[SHENG_AWDL_SERVICE_TLVS_MAX];
+          uint8_t *extracted = st->service_tlvs_scratch;
+          size_t ext_cap = sizeof(st->service_tlvs_scratch);
           size_t ext_len = 0u;
           size_t off = 0u;
           if (take >= 16u && buf[0] == 0x7fu && buf[1] == 0x00u &&
@@ -1175,7 +1255,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
             uint16_t tl = (uint16_t)((uint16_t)buf[off + 1u] | ((uint16_t)buf[off + 2u] << 8));
             size_t rl = 3u + (size_t)tl;
             if (off + rl > take) break;
-            if ((tt == 0x01u || tt == 0x02u || tt == 0x06u) && ext_len + rl <= sizeof(extracted)) {
+            if ((tt == 0x01u || tt == 0x02u || tt == 0x06u) && ext_len + rl <= ext_cap) {
               memcpy(extracted + ext_len, buf + off, rl);
               ext_len += rl;
             }
