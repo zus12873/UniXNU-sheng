@@ -27,6 +27,7 @@
 #include <kern/thread.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
+#include <net/kpi_interface.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -68,6 +69,33 @@ static volatile bool gAwdlEnabled;
 #define SHENG_A80211_IOC_GATEWAY_ADDRESS   450
 #define SHENG_A80211_VIRT_ROLE_AWDL        6u
 #define SHENG_A80211_CAPS_EXT_BYTES        23u
+
+// XNU extended interface flags (bsd/net/if_private.h) required on awdl0 so
+// mDNSResponder recognizes IFEF_AWDL and enables AWDL discovery/Bonjour via
+// wifip2pd. IFEF_AWDL_MASK mandates the first four bits together
+// (bsd/net/kpi_interface.c: ifnet_awdl_check_eflags); IFEF_NOACKPRI matches
+// stock macOS awdl0. Do not enable Skywalk native or txstart flags on this
+// IOEthernetController (outputPacket path).
+static constexpr uint32_t kShengIfefLocalnetPrivate = 0x00020000u;
+static constexpr uint32_t kShengIfefIpv6Nd6Alt      = 0x00040000u;
+static constexpr uint32_t kShengIfefRestrictedRecv  = 0x00080000u;
+static constexpr uint32_t kShengIfefAwdl            = 0x00100000u;
+static constexpr uint32_t kShengIfefNoAckPri        = 0x00200000u;
+#ifdef IFEF_LOCALNET_PRIVATE
+static_assert(kShengIfefLocalnetPrivate == static_cast<uint32_t>(IFEF_LOCALNET_PRIVATE), "IFEF_LOCALNET_PRIVATE");
+#endif
+#ifdef IFEF_IPV6_ND6ALT
+static_assert(kShengIfefIpv6Nd6Alt == static_cast<uint32_t>(IFEF_IPV6_ND6ALT), "IFEF_IPV6_ND6ALT");
+#endif
+#ifdef IFEF_RESTRICTED_RECV
+static_assert(kShengIfefRestrictedRecv == static_cast<uint32_t>(IFEF_RESTRICTED_RECV), "IFEF_RESTRICTED_RECV");
+#endif
+#ifdef IFEF_AWDL
+static_assert(kShengIfefAwdl == static_cast<uint32_t>(IFEF_AWDL), "IFEF_AWDL");
+#endif
+#ifdef IFEF_NOACKPRI
+static_assert(kShengIfefNoAckPri == static_cast<uint32_t>(IFEF_NOACKPRI), "IFEF_NOACKPRI");
+#endif
 
 static_assert(sizeof(sheng_awdl_iouc_event_meta) == 0x30u, "IO80211 event pipe metadata header size");
 static_assert(sizeof(sheng_awdl_iouc_ring_state) == 8u, "IO80211 event pipe ring state size");
@@ -473,6 +501,22 @@ public:
             char name[16];
             snprintf(name, sizeof name, "%s%u", getNamePrefix(), getUnitNumber());
             setProperty("IOInterfaceName", name);
+            if (isAwdl) {
+                constexpr uint32_t kAwdlEflags =
+                    kShengIfefLocalnetPrivate | kShengIfefIpv6Nd6Alt |
+                    kShengIfefRestrictedRecv | kShengIfefAwdl | kShengIfefNoAckPri;
+                static_assert(kAwdlEflags == 0x003e0000u, "AWDL eflags mask");
+                ifnet_t ifp = getIfnet();
+                if (!ifp) {
+                    IOLog("ShengEthernet: %s getIfnet() returned null\n", name);
+                } else {
+                    const errno_t err = ifnet_set_eflags(ifp, kAwdlEflags, kAwdlEflags);
+                    if (err != 0) {
+                        IOLog("ShengEthernet: %s ifnet_set_eflags(0x%08x) failed (%d)\n",
+                              name, static_cast<unsigned>(kAwdlEflags), static_cast<int>(err));
+                    }
+                }
+            }
         }
         return result;
     }

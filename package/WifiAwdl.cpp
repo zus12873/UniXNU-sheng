@@ -59,8 +59,24 @@ static_assert(sizeof(apple80211req_awdl) == 40 && __builtin_offsetof(apple80211r
 IOLock *gAwdlLock;
 bool gAwdlStarted;
 sheng_awdl_ioctl_state gAwdlState;
+constexpr uint32_t kAwdlDiagLogLimit = 64u;
 uint32_t gAwdlLogged[1024 / 32];
+uint32_t gAwdlCtrlLogCount;
+uint32_t gAwdlStateLogCount;
 uint32_t gAwdlTxCount, gAwdlTxDrop, gAwdlRxCount, gAwdlRxDrop;
+
+bool isKeyAwdlCtrlType(int32_t type) {
+  switch (type) {
+  case SHENG_A80211_AWDL_SYNC_ENABLED:   // 117
+  case SHENG_A80211_AWDL_SERVICES:       // 162
+  case SHENG_A80211_AWDL_OPER_MODE:      // 217
+  case SHENG_A80211_AWDL_TX_ACTION:      // 229
+  case SHENG_A80211_AWDL_SERVICE_PARAMS: // 239
+    return true;
+  default:
+    return false;
+  }
+}
 
 void awdlLog(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void awdlLog(int level, const char *fmt, ...) {
@@ -190,6 +206,20 @@ void onAwdlRx(const uint8_t *eth, size_t len) {
 
 void onAwdlStateChanged(const struct nw_wifi_awdl_status *status) {
   if (!status) return;
+  uint32_t cur = __atomic_load_n(&gAwdlStateLogCount, __ATOMIC_RELAXED);
+  if (cur < kAwdlDiagLogLimit &&
+      __atomic_compare_exchange_n(&gAwdlStateLogCount, &cur, cur + 1u, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    awdlLog(6, "wifi-awdl: state enabled=%u is_master=%u peers=%u tx_psf=%u rx_psf=%u tx_mif=%u rx_mif=%u tx_data=%u rx_data=%u",
+            static_cast<unsigned>(status->enabled),
+            static_cast<unsigned>(status->is_master),
+            static_cast<unsigned>(status->peer_count),
+            static_cast<unsigned>(status->tx_psf),
+            static_cast<unsigned>(status->rx_psf),
+            static_cast<unsigned>(status->tx_mif),
+            static_cast<unsigned>(status->rx_mif),
+            static_cast<unsigned>(status->tx_data),
+            static_cast<unsigned>(status->rx_data));
+  }
   uint32_t ev = status->enabled ? (status->is_master ? 2u : 1u) : 0u;
   postAwdlEvent(nullptr, SHENG_A80211_EV_AWDL_SYNC_STATE, &ev, sizeof ev);
 }
@@ -268,13 +298,29 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
     cap = reqLen;
   }
 
+  const bool isKeyCtrlSet = isSet && isKeyAwdlCtrlType(rq->req_type);
+  bool hasWord4 = false;
+  uint32_t word4 = 0u;
+  if (isKeyCtrlSet &&
+      (rq->req_type == SHENG_A80211_AWDL_SYNC_ENABLED ||
+       rq->req_type == SHENG_A80211_AWDL_OPER_MODE) &&
+      buf && reqLen >= 8u && cap >= 8u) {
+    memcpy(&word4, buf + 4, sizeof word4);
+    hasWord4 = true;
+  }
+
   int32_t reqVal = rq->req_val;
   uint32_t outLen = reqLen;
   int rc = 0;
+  bool logCtrlSet = false;
 
   IOLockLock(gAwdlLock);
   rc = sheng_awdl_handle_ioctl(&gAwdlState, &kAwdlOps, &kAwdlErrnos,
                                isSet ? 1 : 0, rq->req_type, &reqVal, &outLen, buf, cap);
+  if (isKeyCtrlSet && gAwdlCtrlLogCount < kAwdlDiagLogLimit) {
+    gAwdlCtrlLogCount++;
+    logCtrlSet = true;
+  }
   IOLockUnlock(gAwdlLock);
 
   if (rc == 0 && !isSet) {
@@ -291,7 +337,17 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
   const int type = rq->req_type;
   const bool first = type >= 0 && type < 1024 && !(gAwdlLogged[type / 32] & (1u << (type % 32)));
   if (type >= 0 && type < 1024) gAwdlLogged[type / 32] |= 1u << (type % 32);
-  if (first || (rc != 0 && rc != EOPNOTSUPP)) {
+  if (logCtrlSet) {
+    if (hasWord4) {
+      awdlLog(6, "wifi-awdl: %s ctrl-set type %d len %u rc %d req_val %d w4 %u",
+              kernelBuf ? "uc" : "ioctl", type, static_cast<unsigned>(reqLen), rc,
+              static_cast<int>(rq->req_val), static_cast<unsigned>(word4));
+    } else {
+      awdlLog(6, "wifi-awdl: %s ctrl-set type %d len %u rc %d req_val %d",
+              kernelBuf ? "uc" : "ioctl", type, static_cast<unsigned>(reqLen), rc,
+              static_cast<int>(rq->req_val));
+    }
+  } else if (first || (rc != 0 && rc != EOPNOTSUPP)) {
     awdlLog(6, "wifi-awdl: %s type %d %s len %u -> %d (out %u val %d)",
             kernelBuf ? "uc" : "ioctl", type, isSet ? "set" : "get", reqLen, rc, rq->req_len, rq->req_val);
   }

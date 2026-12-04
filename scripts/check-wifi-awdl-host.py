@@ -415,7 +415,7 @@ def main():
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
             "-I", str(ROOT / "package"),
             "-I", str(ROOT / "drivers/Ath12kWifi/include"),
-            str(src), "-o", str(exe),
+            str(src), str(ROOT / "package/WifiAwdl.cpp"), "-o", str(exe),
         ]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
@@ -442,8 +442,56 @@ def main():
         raise SystemExit("FAIL: WifiAwdl.cpp opsCountryGet must inspect 802.11d Country IEs from cached BSSes")
     if "sheng_ethernet_awdl_post_event(code, payload, length);" not in awdl_src:
         raise SystemExit("FAIL: WifiAwdl.cpp postAwdlEvent must push events to the awdl0 IOUC event pipe")
+    for ctrl_const in (
+        "SHENG_A80211_AWDL_SYNC_ENABLED",
+        "SHENG_A80211_AWDL_SERVICES",
+        "SHENG_A80211_AWDL_OPER_MODE",
+        "SHENG_A80211_AWDL_TX_ACTION",
+        "SHENG_A80211_AWDL_SERVICE_PARAMS",
+    ):
+        if ctrl_const not in awdl_src:
+            raise SystemExit(f"FAIL: WifiAwdl.cpp must log key AWDL control SET {ctrl_const}")
+    state_match = re.search(r"void onAwdlStateChanged\([^)]*\)\s*\{.*?\n\}", awdl_src, re.S)
+    if not state_match:
+        raise SystemExit("FAIL: WifiAwdl.cpp missing onAwdlStateChanged()")
+    state_body = state_match.group(0)
+    for field in ("enabled", "is_master", "peers", "tx_psf", "rx_psf", "tx_mif", "rx_mif", "tx_data", "rx_data"):
+        if f"{field}=%u" not in state_body:
+            raise SystemExit(f"FAIL: WifiAwdl.cpp onAwdlStateChanged must log {field}")
+    for forbidden_mac in ("self_mac", "master_mac", "sync_mac", "peers["):
+        if forbidden_mac in state_body:
+            raise SystemExit(f"FAIL: WifiAwdl.cpp onAwdlStateChanged must not log MAC field {forbidden_mac}")
 
     eth_src = (ROOT / "package/ShengEthernet.cpp").read_text()
+    if "#include <net/kpi_interface.h>" not in eth_src:
+        raise SystemExit("FAIL: ShengEthernet.cpp must include <net/kpi_interface.h>")
+    expected_eflags = {
+        "kShengIfefLocalnetPrivate": "0x00020000u",
+        "kShengIfefIpv6Nd6Alt": "0x00040000u",
+        "kShengIfefRestrictedRecv": "0x00080000u",
+        "kShengIfefAwdl": "0x00100000u",
+        "kShengIfefNoAckPri": "0x00200000u",
+    }
+    for const_name, const_val in expected_eflags.items():
+        if not re.search(rf"\b{const_name}\s*=\s*{re.escape(const_val)}\b", eth_src):
+            raise SystemExit(f"FAIL: ShengEthernet.cpp must define {const_name} = {const_val}")
+    if "IFEF_SKYWALK_NATIVE" in eth_src or "IFEF_TXSTART" in eth_src:
+        raise SystemExit("FAIL: ShengEthernet.cpp must not set IFEF_SKYWALK_NATIVE or IFEF_TXSTART")
+    attach_match = re.search(
+        r"IOReturn attachToDataLinkLayer\([^)]*\)\s*override\s*\{.*?\n    \}",
+        eth_src,
+        re.S,
+    )
+    if not attach_match:
+        raise SystemExit("FAIL: ShengEthernet.cpp missing ShengWifiInterface::attachToDataLinkLayer()")
+    attach_body = attach_match.group(0)
+    if "if (isAwdl)" not in attach_body or "getIfnet()" not in attach_body or "ifnet_set_eflags(" not in attach_body:
+        raise SystemExit("FAIL: attachToDataLinkLayer must call ifnet_set_eflags(getIfnet(), ...) when isAwdl")
+    for const_name in expected_eflags:
+        if const_name not in attach_body:
+            raise SystemExit(f"FAIL: attachToDataLinkLayer must include {const_name} in AWDL eflags")
+    if re.search(r"0x0*4000000|0x0*80\b", attach_body):
+        raise SystemExit("FAIL: attachToDataLinkLayer must not set IFEF_SKYWALK_NATIVE or IFEF_TXSTART bits")
     if '"IO80211VirtualInterfaceRole", "AirLink"' not in eth_src:
         raise SystemExit('FAIL: ShengEthernet.cpp must set IO80211VirtualInterfaceRole = "AirLink" on awdl0')
     if '"IO80211InterfaceRole", "AWDL"' in eth_src:
