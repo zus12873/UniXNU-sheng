@@ -436,6 +436,50 @@ int main() {
     CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SYNC_ENABLED, &val, &len, buf, sizeof(buf)) == 0);
     CHECK(drv.last_enable == 0 && drv.link_up == 0 && st.sync_enabled == 0u && st.sync_requested == 0u && st.peer_traffic_active == 0u);
 
+    // Regression: SYNC_ENABLED(1) -> SYNC_ENABLED(0) during live AirPlay Receiver must preserve
+    // Active AirPlay over Infrastructure (infra_airplay_active > 0) so subsequent BLE
+    // AWDL_ADVERTISERS (229) and opportunistic Fast AWDL Discovery stay suppressed until
+    // AirPlay unregisters (active=0).
+    build_peer_traffic(buf, "Active AirPlay over Infrastructure", peer_zero, 1u);
+    len = SHENG_AWDL_PEER_TRAFFIC_BYTES;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.infra_airplay_active == 1u && st.sync_enabled == 0u && drv.link_up == 0);
+
+    memcpy(buf, sync_set_on, sizeof(sync_set_on));
+    len = sizeof(sync_set_on);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SYNC_ENABLED, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.sync_enabled == 1u && drv.link_up == 1 && st.infra_airplay_active == 1u);
+
+    memcpy(buf, sync_set_off, sizeof(sync_set_off));
+    len = sizeof(sync_set_off);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SYNC_ENABLED, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.sync_enabled == 0u && drv.link_up == 0 && st.infra_airplay_active == 1u);
+
+    int cfg_suppressed = drv.configure_calls;
+    memset(buf, 0, 44);
+    const uint8_t ble_peer[6] = { 0x02, 0x81, 0x82, 0x83, 0x84, 0x85 };
+    memcpy(buf + 38, ble_peer, 6);
+    len = 44;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_ADVERTISERS, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.active_advertiser_count == 1u && st.sync_enabled == 0u && drv.link_up == 0 && drv.configure_calls == cfg_suppressed);
+
+    build_peer_traffic(buf, "Fast AWDL Discovery", peer_zero, 1u);
+    len = SHENG_AWDL_PEER_TRAFFIC_BYTES;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.peer_traffic_active == 1u && st.sync_enabled == 0u && drv.link_up == 0 && drv.configure_calls == cfg_suppressed);
+
+    // Once AirPlay ends (active=0), infra_airplay_active drops to 0 and pending discovery activates awdl0.
+    build_peer_traffic(buf, "Active AirPlay over Infrastructure", peer_zero, 0u);
+    len = SHENG_AWDL_PEER_TRAFFIC_BYTES;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.infra_airplay_active == 0u && st.sync_enabled == 1u && drv.link_up == 1);
+
+    // Cleanly clear discovery & BLE advertiser via SYNC_ENABLED(0).
+    memcpy(buf, sync_set_off, sizeof(sync_set_off));
+    len = sizeof(sync_set_off);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SYNC_ENABLED, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.sync_enabled == 0u && drv.link_up == 0 && st.peer_traffic_active == 0u && st.active_advertiser_count == 0u);
+
     // Re-activate via PEER_TRAFFIC(active=1) for downstream chanseq/sleep tests.
     build_peer_traffic(buf, "airdrop", peer_a, 1u);
     len = SHENG_AWDL_PEER_TRAFFIC_BYTES;

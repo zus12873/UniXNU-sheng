@@ -542,11 +542,21 @@ static inline void sheng_awdl_recount_traffic(struct sheng_awdl_ioctl_state *st)
 
 static inline SHENG_AWDL_NOINLINE void sheng_awdl_clear_traffic_and_services(struct sheng_awdl_ioctl_state *st,
                                                          const struct sheng_awdl_ops *ops,
-                                                         int clear_services) {
-  memset(st->traffic, 0, sizeof(st->traffic));
-  st->peer_traffic_active = 0u;
-  st->explicit_awdl_active = 0u;
-  st->infra_airplay_active = 0u;
+                                                         int clear_services,
+                                                         int preserve_infra) {
+  if (preserve_infra) {
+    for (size_t i = 0; i < SHENG_AWDL_TRAFFIC_SLOTS; i++) {
+      if (st->traffic[i].in_use && st->traffic[i].kind != SHENG_AWDL_TRAFFIC_INFRA_SUPPRESS) {
+        memset(&st->traffic[i], 0, sizeof(st->traffic[i]));
+      }
+    }
+    sheng_awdl_recount_traffic(st);
+  } else {
+    memset(st->traffic, 0, sizeof(st->traffic));
+    st->peer_traffic_active = 0u;
+    st->explicit_awdl_active = 0u;
+    st->infra_airplay_active = 0u;
+  }
   memset(st->advertisers, 0, sizeof(st->advertisers));
   memset(st->advertiser_used, 0, sizeof(st->advertiser_used));
   st->active_advertiser_count = 0u;
@@ -711,7 +721,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl
   st->sync_enabled = 0u;
   st->sync_requested = 0u;
   st->oper_mode = SHENG_AWDL_OPER_MODE_AUTO;
-  sheng_awdl_clear_traffic_and_services(st, ops, 1);
+  sheng_awdl_clear_traffic_and_services(st, ops, 1, 0);
   st->sleep_acks++;
   if (ops->sleep_quiesce) ops->sleep_quiesce(ops->ctx);
   if (ops->wake_worker) ops->wake_worker(ops->ctx);
@@ -969,7 +979,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         st->sync_requested = 1u;
       } else {
         st->sync_requested = 0u;
-        sheng_awdl_clear_traffic_and_services(st, ops, 1);
+        sheng_awdl_clear_traffic_and_services(st, ops, 1, 1);
       }
       sheng_awdl_sync_hardware(st, ops);
       return 0;
