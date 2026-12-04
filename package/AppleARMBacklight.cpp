@@ -58,11 +58,29 @@ constexpr uint8_t kAddress = 0x11, kBrtLsb = 0x04, kBrtMsb = 0x05;
 // The range CoreBrightness works in. The top level stands for kMaxNits: the panel's luminance has not been measured, so these set the slider's
 // scale, not an absolute brightness. kMidNits is CoreBrightness's own default.
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-constexpr uint32_t kMinNits = 15, kMinLevel = 892;
+constexpr uint32_t kMinNits = 2, kMinLevel = 228;
 #else
 constexpr uint32_t kMinNits = 2;
 #endif
 constexpr uint32_t kMidNits = 140, kMaxNits = 500, kMaxLevel = 2047;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#ifdef __APPLE__
+#define SHENG_BL_RO_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define SHENG_BL_RO_CONST
+#endif
+// 17-entry MacBook-style marketing table (indices 0..16, signed 16.16 nits):
+// 0 bars = 0.00 nits (off), 1 bar = 2.00 nits (lMinProduct, faint visible image),
+// indices 2..11 match Apple Silicon MacBook Pro (2..140 nits), 12 bars = 140.00 nits (lMidProduct),
+// indices 13..15 step smoothly exponentially up to 16 bars = 500.00 nits (lMaxProduct).
+static const int32_t kMacMarketingTable[17] SHENG_BL_RO_CONST = {
+    0x00000000, (int32_t)(kMinNits << 16), 0x000385a5, 0x00058d2d,
+    0x00086483, 0x000c5999, 0x0011ee4e, 0x0019a483,
+    0x00243211, 0x0032e8a8, 0x004781e2, 0x00640544,
+    (int32_t)(kMidNits << 16), 0x00c0758a, 0x0108933c, 0x016bb6ad,
+    (int32_t)(kMaxNits << 16),
+};
+#endif
 constexpr uint32_t kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240;
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
@@ -374,6 +392,17 @@ class ShengBacklight : public IOService {
     // product luminances from their own properties, not from the calibration dictionary: at zero the table rescales to infinity and every
     // slider position means the maximum.
     void publishCalibration() {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (OSData *marketing = OSData::withBytes(kMacMarketingTable, sizeof kMacMarketingTable)) {
+            setProperty("backlight-marketing-table", marketing);
+            marketing->release();
+        }
+        // LmaxProduct is read as 4 bytes of 16.16. LmidProduct and LminProduct take a number as it is; as data they would be read as a float.
+        if (OSData *value = OSData::withBytes(&kMacMarketingTable[16], sizeof kMacMarketingTable[16])) {
+            setProperty("LmaxProduct", value);
+            value->release();
+        }
+#else
         const int32_t table[] = {(int32_t)(kMinNits << 16), (int32_t)(kMidNits << 16), (int32_t)(kMaxNits << 16)};
         if (OSData *marketing = OSData::withBytes(table, sizeof table)) {
             setProperty("backlight-marketing-table", marketing);
@@ -384,6 +413,7 @@ class ShengBacklight : public IOService {
             setProperty("LmaxProduct", value);
             value->release();
         }
+#endif
         const struct {const char *key; uint32_t nits;} products[] = {{"LminProduct", kMinNits}, {"LmidProduct", kMidNits}};
         for (const auto &product : products) {
             if (OSNumber *value = OSNumber::withNumber(product.nits, 32)) {
@@ -510,7 +540,7 @@ public:
         if (value == 0) return 0;
         if (value <= kMinLevel) return kMinNits * 1000;
         if (value >= kMaxLevel) return kMaxNits * 1000;
-        static constexpr uint64_t kExpBitQ24[11] = {
+        static const uint64_t kExpBitQ24[11] SHENG_BL_RO_CONST = {
             16828228, 16879396, 16982198, 17189684, 17612293, 18488935,
             20375295, 24745026, 36496897, 79394785, 375719779
         };
@@ -527,10 +557,11 @@ public:
     // Signed 16.16 nits. macOS inverts the KTZ8866 exponential curve so physical luminance tracks requested nits; iPadOS keeps its proportional mapping.
     static uint32_t levelForNits(int32_t fixed) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        // Minimum brightness (0% slider / lowest F1 notch: CoreBrightness sends 0 or LminProduct = kMinNits << 16)
-        // turns the backlight completely off (0), matching display-off/sleep/lid dark. Any strictly higher request
-        // maps onto the visible [kMinLevel..kMaxLevel] exponential-inverse curve.
-        if (fixed <= (int32_t)(kMinNits << 16)) return 0;
+        // 0 bars (0 nits) turns the backlight completely off (0), matching display-off/sleep/lid dark.
+        // Any positive request maps onto the visible [kMinLevel..kMaxLevel] exponential-inverse curve
+        // so 1 bar (2 nits = lMinProduct) stays faintly visible at kMinLevel (228) instead of going black.
+        if (fixed <= 0) return 0;
+        if (fixed <= (int32_t)(kMinNits << 16)) return kMinLevel;
         if (fixed >= (int32_t)(kMaxNits << 16)) return kMaxLevel;
         const uint64_t targetMilli = ((uint64_t)(uint32_t)fixed * 1000 + (1ULL << 15)) >> 16;
         uint32_t low = kMinLevel, high = kMaxLevel;

@@ -54,7 +54,7 @@ SHENG_PM_ENUM {
     SHENG_LED_MODE_ON        = 2u,
     // KTZ8866 exponential mode: 1.003040572^(-54) ~= 0.8487 (~85% physical nits).
     SHENG_BL_LPM_EXP_STEP    = 54u,
-    SHENG_BL_MACOS_MIN_LEVEL = 892u,
+    SHENG_BL_MACOS_MIN_LEVEL = 228u,
 };
 
 #undef SHENG_PM_ENUM
@@ -154,7 +154,7 @@ static inline uint32_t sheng_backlight_lpm_scale(uint32_t level, uint32_t power_
     if (level >= SHENG_BL_MACOS_MIN_LEVEL) {
         return level > SHENG_BL_LPM_EXP_STEP ? (level - SHENG_BL_LPM_EXP_STEP) : 1u;
     }
-    const uint32_t scaled = (level * 85u) / 100u;
+    const uint32_t scaled = (level * (SHENG_BL_MACOS_MIN_LEVEL - SHENG_BL_LPM_EXP_STEP)) / SHENG_BL_MACOS_MIN_LEVEL;
     return scaled > 0u ? scaled : 1u;
 }
 

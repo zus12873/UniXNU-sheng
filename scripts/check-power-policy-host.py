@@ -77,8 +77,13 @@ int main(void)
     CHECK(!sheng_power_led_mode_valid(UINT32_MAX));
 
     // Backlight LPM scale invariants
+    CHECK(SHENG_BL_MACOS_MIN_LEVEL == 228u);
     CHECK(sheng_backlight_lpm_scale(0u, SHENG_PM_LOW_POWER) == 0u);
     CHECK(sheng_backlight_lpm_scale(1u, SHENG_PM_LOW_POWER) == 1u);
+    CHECK(sheng_backlight_lpm_scale(227u, SHENG_PM_LOW_POWER) == 173u);
+    CHECK(sheng_backlight_lpm_scale(228u, SHENG_PM_LOW_POWER) == 174u);
+    CHECK(sheng_backlight_lpm_scale(892u, SHENG_PM_LOW_POWER) == 838u);
+    CHECK(sheng_backlight_lpm_scale(2047u, SHENG_PM_LOW_POWER) == 1993u);
     uint32_t prev = 0u;
     for (uint32_t lv = 0u; lv <= 2047u; ++lv) {
         CHECK(sheng_backlight_lpm_scale(lv, SHENG_PM_AUTO) == lv);
