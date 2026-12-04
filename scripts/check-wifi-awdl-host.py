@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Host ASan/UBSan test for macOS software AWDL IOCTLs, MAC derivation, NAN disable,
-synchronous sleep-ack (<50 ms), and ShengEthernet/WifiNet regressions."""
+"""Host ASan/UBSan test for macOS 27 software AWDL IOCTLs, MAC derivation,
+CN/global social channels, wifip2pd/CoreWiFi struct alignment, NAN disable,
+synchronous sleep-ack (<50 ms), and ShengEthernet/WifiAwdl invariants."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +34,7 @@ static int g_checks = 0;
 
 struct MockDriver {
   struct nw_wifi_awdl_status st{};
+  char country[3] = { 'X', 'X', 0 };
   int configure_calls = 0;
   int last_enable = -1;
   uint32_t last_mode = 0;
@@ -53,7 +56,7 @@ static int m_configure(void *ctx, int enable, uint32_t mode, const uint8_t *mac)
   d->st.is_master = enable ? 1u : 0u;
   if (mac) memcpy(d->st.self_mac, mac, 6);
   if (mac) memcpy(d->st.master_mac, mac, 6);
-  d->st.current_freq_mhz = enable ? 5220u : 0u;
+  d->st.current_freq_mhz = enable ? 5745u : 0u;
   return 0;
 }
 
@@ -74,8 +77,9 @@ static void m_status_get(void *ctx, struct nw_wifi_awdl_status *out) {
   *out = d->st;
 }
 
-static void m_country_get(void *, char cc[3]) {
-  cc[0] = 'U'; cc[1] = 'S'; cc[2] = 0;
+static void m_country_get(void *ctx, char cc[3]) {
+  auto *d = static_cast<MockDriver *>(ctx);
+  memcpy(cc, d->country, 3);
 }
 
 static void m_sleep_quiesce(void *ctx) {
@@ -109,7 +113,6 @@ int main() {
   CHECK((awdl_mac[0] & 0x03u) == 0x02u);
   CHECK(memcmp(en0_mac, awdl_mac, 6) != 0);
 
-  // Also test globally-administered primary MAC.
   const uint8_t ga_mac[6] = { 0x3c, 0x22, 0xfb, 0x01, 0x02, 0x03 };
   sheng_awdl_derive_mac(ga_mac, awdl_mac);
   CHECK((awdl_mac[0] & 0x03u) == 0x02u);
@@ -124,49 +127,133 @@ int main() {
   };
   const struct sheng_awdl_errnos err = { EINVAL, EOPNOTSUPP };
 
-  // 2. GET BSSID, country, card caps, supported channels, op mode.
-  uint8_t buf[512];
+  // 2. CoreWiFi / airportd virtual interface identity & caps (macOS 27).
+  uint8_t buf[4096];
   int32_t val = 0;
-  uint32_t len = 6;
-  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_BSSID, &val, &len, buf, sizeof(buf)) == 0);
+  uint32_t len = 0;
+
+  // VIRTUAL_IF_ROLE (96): both len=0 (user client 4 B) and len=4 (ioctl) return 6 (AWDL).
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_VIRTUAL_IF_ROLE, &val, &len, nullptr, 0) == 0);
+  CHECK(val == 6);
+  len = 4; val = 0;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_VIRTUAL_IF_ROLE, &val, &len, buf, sizeof(buf)) == 0);
+  uint32_t role_out = 0;
+  memcpy(&role_out, buf, 4);
+  CHECK(len == 4 && role_out == 6u);
+
+  // VIRTUAL_IF_PARENT (97): returns "en0".
+  len = 16;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_VIRTUAL_IF_PARENT, &val, &len, buf, sizeof(buf)) == 0);
+  CHECK(len == 16 && strcmp(reinterpret_cast<char *>(buf), "en0") == 0);
+
+  // BSSID (9): returns fixed Apple AWDL BSSID 00:25:00:FF:94:73.
+  len = 6;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_BSSID, &val, &len, buf, sizeof(buf)) == 0);
   CHECK(len == 6 && memcmp(buf, kShengAwdlBssid, 6) == 0);
 
-  len = 3;
-  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_COUNTRY_CODE, &val, &len, buf, sizeof(buf)) == 0);
-  CHECK(buf[0] == 'U' && buf[1] == 'S' && buf[2] == 0);
-
-  len = SHENG_WIFI_CAPS_BYTES;
+  // CARD_CAPS (12): 23-byte raw bitmap, bit 32 (AWDL) SET, bit 72 (NAN) CLEAR.
+  len = SHENG_AWDL_CAPS_BYTES;
   CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_CARD_CAPS, &val, &len, buf, sizeof(buf)) == 0);
-  CHECK((buf[66u / 8u] & (1u << (66u % 8u))) != 0);
+  CHECK(len == 23u);
+  CHECK((buf[32u / 8u] & (1u << (32u % 8u))) != 0);
+  CHECK((buf[72u / 8u] & (1u << (72u % 8u))) == 0);
 
   len = 0; val = 0;
   CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_OP_MODE, &val, &len, nullptr, 0) == 0);
   CHECK(val == 0x80);
 
-  // 3. SET OPER_MODE=1 enables AWDL, brings link up, and reports sync state = MASTER (2).
-  uint32_t mode_req[2] = { 1u, 1u };
+  // 3. Country-code auto-refresh & explicit CN social channel update (ch 6 + ch 149).
+  drv.country[0] = 'C'; drv.country[1] = 'N'; drv.country[2] = 0;
+  len = 3;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_COUNTRY_CODE, &val, &len, buf, sizeof(buf)) == 0);
+  CHECK(buf[0] == 'C' && buf[1] == 'N' && buf[2] == 0);
+  CHECK(st.master_chan == 149u && st.sec_master_chan == 6u);
+
+  // GET PREF_CHANNELS (244, 12 B) must succeed (NOT blocked as NAN!) and report CN (149, 6).
+  len = 12;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_PREF_CHANNELS, &val, &len, buf, sizeof(buf)) == 0);
+  uint32_t pref[3] = {};
+  memcpy(pref, buf, sizeof(pref));
+  CHECK(len == 12u && pref[0] == 1u && pref[1] == 149u && pref[2] == 6u);
+
+  // SET COUNTRY_CODE "CN" pushes CN chanseq (ch 6 + ch 149) and posts EV_COUNTRY_CODE (11).
+  drv.events.clear();
+  buf[0] = 'c'; buf[1] = 'n'; buf[2] = 0;
+  len = 3;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_COUNTRY_CODE, &val, &len, buf, sizeof(buf)) == 0);
+  CHECK(drv.chanseq_calls == 1 && drv.st.chanseq[0] == 6u && drv.st.chanseq[8] == 149u && drv.st.chanseq[4] == 0u);
+  CHECK(drv.events.size() == 1u && drv.events[0] == SHENG_A80211_EV_COUNTRY_CODE);
+
+  // 4. SET PEER_TRAFFIC_REGISTRATION (164, 184 B, active=1 at offset 0x90) activates AWDL & link.
+  drv.events.clear();
+  memset(buf, 0, 184);
+  uint32_t ver1 = 1u, active1 = 1u;
+  memcpy(buf, &ver1, 4);
+  memcpy(buf + 0x90, &active1, 4);
+  len = 184;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
+  CHECK(drv.configure_calls == 1 && drv.last_enable == 1 && drv.link_up == 1);
+  CHECK(st.peer_traffic_active == 1u);
+  CHECK(drv.events.size() == 1u && drv.events[0] == SHENG_A80211_EV_AWDL_SYNC_STATE);
+  CHECK(SHENG_A80211_EV_AWDL_SYNC_STATE == 46);
+
+  // 5. SET OPER_MODE (217) = 2 updates mode and GET SYNC_STATE (134, 24 B) reports MASTER (2).
+  uint32_t mode_req[2] = { 1u, 2u };
   memcpy(buf, mode_req, sizeof(mode_req));
   len = sizeof(mode_req); val = 0;
   CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == 0);
-  CHECK(drv.configure_calls == 1 && drv.last_enable == 1 && drv.last_mode == 1u);
-  CHECK(drv.link_up == 1);
-
-  len = 0; val = 0;
-  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_SYNC_STATE, &val, &len, nullptr, 0) == 0);
-  CHECK(val == 2);
-
-  // 4. SET/GET SYNC_CHANSEQ round-trip.
-  uint8_t seq_in[16] = { 6, 0, 0, 0, 44, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0 };
-  memcpy(buf, seq_in, 16);
-  len = 16;
-  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SYNC_CHANSEQ, &val, &len, buf, sizeof(buf)) == 0);
-  CHECK(drv.chanseq_calls == 1 && drv.st.chanseq[0] == 6u && drv.st.chanseq[4] == 44u && drv.st.chanseq[8] == 149u);
+  CHECK(drv.last_mode == 2u);
 
   len = 24;
-  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_SYNC_CHANSEQ, &val, &len, buf, sizeof(buf)) == 0);
-  CHECK(len == 24 && buf[8] == 6u && buf[12] == 44u && buf[16] == 149u);
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_SYNC_STATE, &val, &len, buf, sizeof(buf)) == 0);
+  uint32_t sync_st[2] = {};
+  memcpy(sync_st, buf, sizeof(sync_st));
+  CHECK(len == 24u && sync_st[0] == 1u && sync_st[1] == 2u);
 
-  // 5. Peer DB export with 1 active peer.
+  // 6. macOS 27 400-byte SYNC_CHANSEQ (129) GET & SET round-trip.
+  len = SHENG_AWDL_CHANSEQ_WIRE_BYTES;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_SYNC_CHANSEQ, &val, &len, buf, sizeof(buf)) == 0);
+  CHECK(len == 400u);
+  CHECK(buf[4] == 3u && buf[5] == 16u && buf[6] == 1u);
+  struct sheng_wifi_channel ch0{}, ch8{};
+  memcpy(&ch0, buf + 12u + 0u * 12u, sizeof(ch0));
+  memcpy(&ch8, buf + 12u + 8u * 12u, sizeof(ch8));
+  CHECK(ch0.channel == 6u && (ch0.flags & SHENG_APPLE80211_C_FLAG_2GHZ) != 0);
+  CHECK(ch8.channel == 149u && (ch8.flags & SHENG_APPLE80211_C_FLAG_5GHZ) != 0);
+
+  // Modify slot 4 to ch 44 in the 400-byte wire struct and SET back.
+  struct sheng_wifi_channel ch4 = { 1u, 44u, SHENG_APPLE80211_C_FLAG_5GHZ | SHENG_APPLE80211_C_FLAG_20MHZ };
+  memcpy(buf + 12u + 4u * 12u, &ch4, sizeof(ch4));
+  len = 400u;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SYNC_CHANSEQ, &val, &len, buf, sizeof(buf)) == 0);
+  CHECK(drv.st.chanseq[0] == 6u && drv.st.chanseq[4] == 44u && drv.st.chanseq[8] == 149u);
+
+  // 7. SERVICE_PARAMS (239) succeeds, ELECTION_PARAMS (155, 56 B), STATISTICS (223, 3752 B),
+  //    SOCIAL_SLOTS (163, 8 B), SYNC_PARAMS (116, 24 B), PEER_DB (203).
+  len = 16;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SERVICE_PARAMS, &val, &len, buf, sizeof(buf)) == 0);
+
+  len = 56;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_ELECTION_PARAMS, &val, &len, buf, sizeof(buf)) == 0);
+  CHECK(len == 56u);
+
+  len = 3752;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_STATISTICS, &val, &len, buf, sizeof(buf)) == 0);
+  CHECK(len == 3752u);
+
+  len = 24;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_SYNC_PARAMS, &val, &len, buf, sizeof(buf)) == 0);
+  CHECK(len == 24u);
+
+  memset(buf, 0, 8);
+  memcpy(buf, &ver1, 4);
+  buf[4] = 3u;
+  len = 8;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SOCIAL_SLOTS, &val, &len, buf, sizeof(buf)) == 0);
+  len = 8;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_SOCIAL_SLOTS, &val, &len, buf, sizeof(buf)) == 0);
+  CHECK(len == 8u && buf[4] == 3u);
+
   drv.st.peer_count = 1u;
   const uint8_t peer_mac[6] = { 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
   memcpy(drv.st.peers[0].mac, peer_mac, 6);
@@ -176,16 +263,19 @@ int main() {
   drv.st.peers[0].age_ms = 250u;
   len = 64;
   CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_PEER_DB, &val, &len, buf, sizeof(buf)) == 0);
-  CHECK(len == 24u);
-  CHECK(memcmp(buf + 8, peer_mac, 6) == 0);
+  CHECK(len == 24u && memcmp(buf + 8, peer_mac, 6) == 0);
 
-  // 6. NAN IOCTL queries must cleanly return EOPNOTSUPP.
+  // 8. Real NAN IOCTL (268 = NAN_ENABLED) must return EOPNOTSUPP and increment nan_rejects;
+  //    llw0 create (293) returns EOPNOTSUPP without counting as NAN.
   len = 16;
-  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, 232, &val, &len, buf, sizeof(buf)) == EOPNOTSUPP);
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, 268, &val, &len, buf, sizeof(buf)) == EOPNOTSUPP);
+  CHECK(st.nan_rejects == 1u);
+  len = 24;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_LLW_IF_CREATE, &val, &len, buf, sizeof(buf)) == EOPNOTSUPP);
   CHECK(st.nan_rejects == 1u);
 
-  // 7. Synchronous sleep-ack on kPower(0) must complete well under 50 ms and post
-  //    kEvPowerChanged + APPLE80211_M_DRIVER_AVAILABLE.
+  // 9. Synchronous sleep-ack on kPower(0) must complete well under 50 ms and post
+  //    kEvPowerChanged (1) + APPLE80211_M_DRIVER_AVAILABLE (55).
   drv.events.clear();
   uint32_t pwr_off[3] = { 1u, 1u, 0u };
   memcpy(buf, pwr_off, sizeof(pwr_off));
@@ -197,12 +287,13 @@ int main() {
   CHECK(elapsed_ms < 50);
   CHECK(drv.sleep_quiesce_calls == 1);
   CHECK(drv.link_up == 0);
-  CHECK(st.sleep_acks == 1u && st.power_on == 0u && st.sleeping == 1u);
+  CHECK(st.sleep_acks == 1u && st.power_on == 0u && st.sleeping == 1u && st.peer_traffic_active == 0u);
   CHECK(drv.events.size() == 2u);
   CHECK(drv.events[0] == SHENG_A80211_EV_POWER_CHANGED);
   CHECK(drv.events[1] == SHENG_A80211_EV_DRIVER_AVAILABLE);
+  CHECK(SHENG_A80211_EV_DRIVER_AVAILABLE == 55);
 
-  // 8. Wake notification posts APPLE80211_M_DRIVER_AVAILABLE again.
+  // 10. Wake notification posts APPLE80211_M_DRIVER_AVAILABLE (55) again.
   drv.events.clear();
   sheng_awdl_handle_wake(&st, &ops);
   CHECK(st.sleeping == 0u);
@@ -248,7 +339,21 @@ def main():
     adj_pos = awdl_src.find("mbuf_adj(m, 14);")
     if "#include <net/bpf.h>" not in awdl_src or tap_pos < 0 or adj_pos < 0 or tap_pos >= adj_pos:
         raise SystemExit("FAIL: WifiAwdl.cpp must include <net/bpf.h> and call bpf_tap_in before mbuf_adj(m, 14)")
-    print("PASS: WifiAwdl.cpp RX BPF tap ordering check")
+    if "ifnet_stat_increment_in(ifp, 1," not in awdl_src:
+        raise SystemExit("FAIL: WifiAwdl.cpp must increment RX ifnet stats on successful ifnet_input")
+    if "nw_wifi_bss_count()" not in awdl_src:
+        raise SystemExit("FAIL: WifiAwdl.cpp opsCountryGet must inspect 802.11d Country IEs from cached BSSes")
+
+    eth_src = (ROOT / "package/ShengEthernet.cpp").read_text()
+    if '"IO80211VirtualInterfaceRole", "AirLink"' not in eth_src:
+        raise SystemExit('FAIL: ShengEthernet.cpp must set IO80211VirtualInterfaceRole = "AirLink" on awdl0')
+    if '"IO80211InterfaceRole", "AWDL"' in eth_src:
+        raise SystemExit('FAIL: ShengEthernet.cpp must not set IO80211InterfaceRole on awdl0')
+    if "!isAwdl && gAwdlEnabled" not in eth_src:
+        raise SystemExit("FAIL: ShengEthernet.cpp must gate en0 AWDL caps/VIF hooks strictly on gAwdlEnabled (awdl=1)")
+    if re.search(r"\bvirtual\b", eth_src):
+        raise SystemExit("FAIL: ShengEthernet.cpp must not declare new virtual methods (vtable ABI lock)")
+    print("PASS: WifiAwdl.cpp & ShengEthernet.cpp static invariants check")
 
 
 if __name__ == "__main__":

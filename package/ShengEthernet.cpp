@@ -23,6 +23,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <kern/thread.h>
 #include <sys/errno.h>
+#include <sys/systm.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #pragma clang diagnostic push
@@ -52,9 +53,27 @@ static int (*volatile gAwdlOutput)(mbuf_t);
 static int (*volatile gAwdlRequest)(unsigned long, void *);
 static int (*volatile gAwdlKernelRequest)(unsigned long, void *, void *, uint32_t);
 static volatile bool gAwdlLink;
+static volatile bool gAwdlEnabled;
 
 #define SHENG_SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SHENG_SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
+#define SHENG_A80211_IOC_CARD_CAPS         12
+#define SHENG_A80211_IOC_VIRTUAL_IF_CREATE 94
+#define SHENG_A80211_IOC_VIRTUAL_IF_DELETE 95
+#define SHENG_A80211_VIRT_ROLE_AWDL        6u
+#define SHENG_A80211_CAPS_EXT_BYTES        23u
+
+struct sheng_apple80211req_wire {
+    char req_if_name[16];
+    int32_t req_type;
+    int32_t req_val;
+    uint32_t req_len;
+    uint32_t req_kernel;
+    user_addr_t req_data;
+};
+static_assert(sizeof(sheng_apple80211req_wire) == 40 &&
+              __builtin_offsetof(sheng_apple80211req_wire, req_data) == 32,
+              "apple80211req wire layout");
 
 namespace {
 
@@ -140,7 +159,33 @@ public:
                 if (set && !administrator) result = kIOReturnNotPrivileged;
                 else {
                     if (sent < length) memset(input + kDataAt + sent, 0, length - sent);   // what the caller did not send is zero
-                    result = static_cast<IOReturn>(handler(code, input + kRequestAt, input + kDataAt, length));
+                    int32_t reqType = 0;
+                    memcpy(&reqType, input + kRequestAt + 16, 4);
+                    // When boot-arg awdl=1 is active, en0 advertises APPLE80211_CAP_AWDL (bit 32) and
+                    // answers VIRTUAL_IF_CREATE/DELETE so wifip2pd discovers the pre-attached awdl0
+                    // interface without modifying WifiNet.cpp or affecting awdl=0 boots.
+                    if (!isAwdl && gAwdlEnabled && set && reqType == SHENG_A80211_IOC_VIRTUAL_IF_CREATE) {
+                        uint32_t role = 0;
+                        if (length >= 16) memcpy(&role, input + kDataAt + 12, 4);
+                        else memcpy(&role, input + kRequestAt + 20, 4);
+                        result = (role == SHENG_A80211_VIRT_ROLE_AWDL) ? 0 : EOPNOTSUPP;
+                    } else if (!isAwdl && gAwdlEnabled && set && reqType == SHENG_A80211_IOC_VIRTUAL_IF_DELETE) {
+                        result = 0;
+                    } else {
+                        result = static_cast<IOReturn>(handler(code, input + kRequestAt, input + kDataAt, length));
+                        if (!result && !set && !isAwdl && gAwdlEnabled && reqType == SHENG_A80211_IOC_CARD_CAPS) {
+                            uint32_t capsLen = 0;
+                            memcpy(&capsLen, input + kRequestAt + 24, 4);
+                            if (capsLen > kDataMax) capsLen = kDataMax;
+                            if (capsLen < SHENG_A80211_CAPS_EXT_BYTES && room >= SHENG_A80211_CAPS_EXT_BYTES) {
+                                memset(input + kDataAt + capsLen, 0, SHENG_A80211_CAPS_EXT_BYTES - capsLen);
+                                capsLen = SHENG_A80211_CAPS_EXT_BYTES;
+                                memcpy(input + kRequestAt + 24, &capsLen, 4);
+                            }
+                            if (capsLen >= 5) input[kDataAt + 4] |= 0x01u;                      // bit 32: APPLE80211_CAP_AWDL
+                            if (capsLen >= 10) input[kDataAt + 9] &= static_cast<uint8_t>(~0x01u); // bit 72: NAN stays off
+                        }
+                    }
                     if (!result && !set) {
                         uint32_t value; memcpy(&value, input + kRequestAt + 20, 4);
                         memcpy(&length, input + kRequestAt + 24, 4);
@@ -188,7 +233,37 @@ public:
     SInt32 performCommand(IONetworkController *controller, unsigned long cmd, void *arg0, void *arg1) override {
         if (cmd == SHENG_SIOCSA80211 || cmd == SHENG_SIOCGA80211) {
             int (*request)(unsigned long, void *) = isAwdl ? gAwdlRequest : gWifiRequest;
-            return request && arg1 ? request(cmd, arg1) : ENXIO;
+            if (!request || !arg1) return ENXIO;
+            if (!isAwdl && gAwdlEnabled) {
+                sheng_apple80211req_wire *rq = static_cast<sheng_apple80211req_wire *>(arg1);
+                if (cmd == SHENG_SIOCSA80211 && rq->req_type == SHENG_A80211_IOC_VIRTUAL_IF_CREATE) {
+                    uint32_t role = static_cast<uint32_t>(rq->req_val);
+                    if (rq->req_data && rq->req_len >= 16) {
+                        if (copyin(rq->req_data + 12, &role, sizeof role) != 0) return EFAULT;
+                    }
+                    return (role == SHENG_A80211_VIRT_ROLE_AWDL) ? 0 : EOPNOTSUPP;
+                }
+                if (cmd == SHENG_SIOCSA80211 && rq->req_type == SHENG_A80211_IOC_VIRTUAL_IF_DELETE) {
+                    return 0;
+                }
+                if (cmd == SHENG_SIOCGA80211 && rq->req_type == SHENG_A80211_IOC_CARD_CAPS) {
+                    const uint32_t userCap = rq->req_len;
+                    const SInt32 rc = request(cmd, arg1);
+                    if (rc == 0 && rq->req_data && userCap >= 5) {
+                        uint8_t caps[SHENG_A80211_CAPS_EXT_BYTES] = {};
+                        const uint32_t have = rq->req_len < sizeof caps ? rq->req_len : static_cast<uint32_t>(sizeof caps);
+                        const uint32_t want = userCap >= sizeof caps ? static_cast<uint32_t>(sizeof caps)
+                                                                     : (have < userCap ? have : userCap);
+                        if (have > 0 && copyin(rq->req_data, caps, have) == 0) {
+                            caps[4] |= 0x01u;
+                            caps[9] &= static_cast<uint8_t>(~0x01u);
+                            if (copyout(caps, rq->req_data, want) == 0) rq->req_len = want;
+                        }
+                    }
+                    return rc;
+                }
+            }
+            return request(cmd, arg1);
         }
         return IOEthernetInterface::performCommand(controller, cmd, arg0, arg1);
     }
@@ -306,8 +381,7 @@ bool ShengEthernet::start(IOService *provider)
     if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false)) return false;
     if (isAwdl) {
         interface->setProperty("IOClassNameOverride", "IO80211P2PInterface");
-        interface->setProperty("IO80211InterfaceRole", "AWDL");
-        interface->setProperty("IO80211VirtualInterfaceRole", "AWDL");
+        interface->setProperty("IO80211VirtualInterfaceRole", "AirLink");
     } else {
         interface->setProperty("IO80211InterfaceRole", "Infrastructure");
     }
@@ -354,6 +428,7 @@ void worker(void *, wait_result_t)
                 awdlCtrl->registerService();
                 awdlCtrl->retain();
                 gAwdlController = awdlCtrl;
+                gAwdlEnabled = true;
             } else {
                 if (awdlAttached) awdlCtrl->detach(parent);
                 IOLog("ShengEthernet: awdl0 controller not started\n");

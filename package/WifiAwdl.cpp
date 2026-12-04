@@ -58,7 +58,7 @@ static_assert(sizeof(apple80211req_awdl) == 40 && __builtin_offsetof(apple80211r
 IOLock *gAwdlLock;
 bool gAwdlStarted;
 sheng_awdl_ioctl_state gAwdlState;
-uint32_t gAwdlLogged[256 / 32];
+uint32_t gAwdlLogged[1024 / 32];
 uint32_t gAwdlTxCount, gAwdlTxDrop, gAwdlRxCount, gAwdlRxDrop;
 
 void awdlLog(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -99,7 +99,35 @@ void opsStatusGet(void *, struct nw_wifi_awdl_status *out) {
   nw_wifi_awdl_status_get(out);
 }
 void opsCountryGet(void *, char cc[3]) {
-  nw_wifi_country_get(cc);
+  // Match WifiNet.cpp country(): inspect cached AP beacons' 802.11d Country IE (id 7)
+  // first so CN social channels (ch 6 + ch 149) take effect immediately on boot even
+  // before firmware regulatory convergence, falling back to nw_wifi_country_get().
+  cc[0] = 'X';
+  cc[1] = 'X';
+  cc[2] = '\0';
+  int best = -200;
+  nw_bss_info b;
+  for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
+    if (nw_wifi_bss_get(i, &b) || b.signal_dbm <= best) continue;
+    for (unsigned o = 0; o + 2u <= b.ie_len && o + 2u + b.ie[o + 1] <= b.ie_len; o += 2u + b.ie[o + 1]) {
+      if (b.ie[o] == 7u && b.ie[o + 1] >= 2u &&
+          b.ie[o + 2] >= 'A' && b.ie[o + 2] <= 'Z' &&
+          b.ie[o + 3] >= 'A' && b.ie[o + 3] <= 'Z') {
+        cc[0] = static_cast<char>(b.ie[o + 2]);
+        cc[1] = static_cast<char>(b.ie[o + 3]);
+        best = b.signal_dbm;
+        break;
+      }
+    }
+  }
+  if (best == -200) {
+    char fw[3] = { 'X', 'X', '\0' };
+    nw_wifi_country_get(fw);
+    if (fw[0] >= 'A' && fw[0] <= 'Z' && fw[1] >= 'A' && fw[1] <= 'Z') {
+      cc[0] = fw[0];
+      cc[1] = fw[1];
+    }
+  }
 }
 void opsSleepQuiesce(void *) {
   nw_wifi_awdl_sleep_quiesce();
@@ -152,6 +180,9 @@ void onAwdlRx(const uint8_t *eth, size_t len) {
     gAwdlRxDrop++;
     return;
   }
+  // IOEthernetInterface attaches a host-only Skywalk compat nexus where dlil_input_sync
+  // skips stats sync; increment RX counters explicitly like WifiNet.cpp flush_rx().
+  ifnet_stat_increment_in(ifp, 1, static_cast<uint32_t>(len), 0);
   gAwdlRxCount++;
 }
 
@@ -176,6 +207,9 @@ int awdlOutput(mbuf_t m) {
   const size_t len = mbuf_pkthdr_len(m);
   ifnet_t ifp = sheng_ethernet_awdl_ifnet();
   int err = EINVAL;
+  // Note: IONetworkInterface::dequeueOutputPackets already calls feedPacketOutputTap
+  // before ShengEthernet::outputPacket(), so outbound frames are tapped without a
+  // duplicate bpf_tap_out() here (same invariant as WifiNet.cpp SHENG_WIFI_ETHERNET).
   if (len >= 14 && len <= 1514) {
     uint8_t *flat = static_cast<uint8_t *>(IOMallocData(len));
     if (!flat) {
@@ -253,8 +287,8 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
   if (scratch) IOFreeData(scratch, cap);
 
   const int type = rq->req_type;
-  const bool first = type >= 0 && type < 256 && !(gAwdlLogged[type / 32] & (1u << (type % 32)));
-  if (type >= 0 && type < 256) gAwdlLogged[type / 32] |= 1u << (type % 32);
+  const bool first = type >= 0 && type < 1024 && !(gAwdlLogged[type / 32] & (1u << (type % 32)));
+  if (type >= 0 && type < 1024) gAwdlLogged[type / 32] |= 1u << (type % 32);
   if (first || (rc != 0 && rc != EOPNOTSUPP)) {
     awdlLog(6, "wifi-awdl: %s type %d %s len %u -> %d (out %u val %d)",
             kernelBuf ? "uc" : "ioctl", type, isSet ? "set" : "get", reqLen, rc, rq->req_len, rq->req_val);
