@@ -9,6 +9,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main() -> None:
     src = (ROOT / 'drivers/QcomIris/kernel/VtHost.cpp').read_text()
+    start_limits = src.index('constexpr unsigned SoftDeviceSessions =')
+    end_limits = src.index('constexpr uint32_t EvictIdleMs =')
+    limits_body = src[start_limits:end_limits]
     start_known = src.index('bool findKnownSurface(')
     end_known = src.index('// One message from the guest')
     known_body = src[start_known:end_known]
@@ -53,8 +56,18 @@ static void releaseSurface(IOUserClient *client, uint32_t id) {
     g_held.erase(id);
     g_released.push_back(id);
 }
-''' + known_body + r'''
+''' + limits_body + known_body + r'''
 int main() {
+    /* Verify resolution-aware session limits: 4 AirPlay 8-bit tiles stay open, 4K/10-bit keep 2/3 cap. */
+    unsigned soft = 0, hard = 0;
+    sessionLimits(4ULL * 2204 * 368, false, soft, hard);
+    assert(soft == 5 && hard == 6);
+    sessionLimits(4ULL * 3048 * 508, false, soft, hard);
+    assert(soft == 5 && hard == 6);
+    sessionLimits(4ULL * 2204 * 368, true, soft, hard);
+    assert(soft == 2 && hard == 3);
+    sessionLimits(2ULL * 3840 * 2160, false, soft, hard);
+    assert(soft == 2 && hard == 3);
     Session s;
     /* Pin 6 capture surfaces (IDs 1..6) as active DMA targets, then stream 200 pool surfaces through Dbuf. */
     for (unsigned i = 0; i < 6; ++i) {

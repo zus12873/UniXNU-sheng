@@ -149,6 +149,17 @@ constexpr uint32_t FinishMs = 2000;   // a dfin with no frame coming out for thi
 // its age once HardDeviceSessions are (makeRoom); a session closed so starts again at its next sync sample, or from the frames
 // since its last (MaxReplay).
 constexpr unsigned SoftDeviceSessions = 2, HardDeviceSessions = 3;
+// Light 8-bit sessions (e.g. AirPlay Screen Mirroring's 4 concurrent horizontal tiles, ~3.2-6.2 Mpx combined)
+// stay below the 4K aerial memory budget and can safely occupy up to 6 of IrisMedia's 8 hardware slots without
+// evicting one another on every frame.
+constexpr unsigned SoftLightDeviceSessions = 5, HardLightDeviceSessions = 6;
+constexpr uint64_t LightSessionPixelBudget = 12ULL * 1000 * 1000;
+
+void sessionLimits(uint64_t activePixels, bool anyTenBit, unsigned &softCap, unsigned &hardCap) {
+    const bool light = !anyTenBit && activePixels <= LightSessionPixelBudget;
+    softCap = light ? SoftLightDeviceSessions : SoftDeviceSessions;
+    hardCap = light ? HardLightDeviceSessions : HardDeviceSessions;
+}
 constexpr uint32_t EvictIdleMs = 500;
 // A session let go is drained first (its last frames, which the codec keeps for reordering till the stream ends, handed over with
 // pixels): for at most EvictDrainMs, and only one with at most EvictFrames still to hand over. The player gives no dfin till much
@@ -2474,10 +2485,14 @@ bool makeRoom(Session *self, bool force = false) {
         const uint64_t now = mach_absolute_time();
         IOLockLock(gTableLock);
         unsigned open = 0;
+        uint64_t activePixels = uint64_t(self->width) * self->height;
+        bool anyTenBit = self->tenBit;
         Session *oldest = nullptr, *oldestIdle = nullptr, *oldestDone = nullptr;
         for (Session *s : gTable) {
             if (!s || s == self || !s->open || !s->workerRunning || s->evict) continue;
             ++open;
+            activePixels += uint64_t(s->width) * s->height;
+            if (s->tenBit) anyTenBit = true;
             if (!oldest || s->lastInputAt < oldest->lastInputAt) oldest = s;
             const bool drainable = s->outstandingCount <= EvictFrames && s->inputHead == s->inputTail;
             if (drainable && (!oldestDone || s->lastInputAt < oldestDone->lastInputAt)) oldestDone = s;
@@ -2489,10 +2504,12 @@ bool makeRoom(Session *self, bool force = false) {
                  (s->finished == oldestIdle->finished && s->lastInputAt < oldestIdle->lastInputAt)))
                 oldestIdle = s;
         }
+        unsigned softCap = SoftDeviceSessions, hardCap = HardDeviceSessions;
+        sessionLimits(activePixels, anyTenBit, softCap, hardCap);
         // Never one with more than EvictFrames still to hand over, but for a device refusal: the player shows a clip seconds
         // after reading it in, and a clip on screen whose frames all came back without pixels killed it (11-04 on the reference device, v3:
-        // dropped or failed alike). Past HardDeviceSessions, the least recently fed of those, idle or not (it starts again).
-        Session *victim = force && !any ? oldest : open >= HardDeviceSessions ? oldestDone : open >= SoftDeviceSessions ? oldestIdle : nullptr;
+        // dropped or failed alike). Past hardCap, the least recently fed of those, idle or not (it starts again).
+        Session *victim = force && !any ? oldest : open >= hardCap ? oldestDone : open >= softCap ? oldestIdle : nullptr;
         if (victim) {
             IOLockLock(victim->lock);
             victim->evict = true;
