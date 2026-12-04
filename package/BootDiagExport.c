@@ -519,6 +519,102 @@ static int unixnu_fingerprint SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fingerprint, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fingerprint, "A",
             "Read-only FPC1020 fingerprint hardware and QSEE channel status");
 
+#include "ShengPowerPolicy.h"
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+
+static int unixnu_require_root(const struct sysctl_req *req) {
+  if (!req->newptr) return 0;
+  return kauth_cred_getuid(kauth_cred_get()) == 0 ? 0 : EPERM;
+}
+
+static int unixnu_power_mode SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_power_mode) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_power_mode, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || !sheng_power_mode_valid((uint32_t)value)) return EINVAL;
+  if (sheng_power_policy_set_mode) sheng_power_policy_set_mode((uint32_t)value, 1);
+  else __atomic_store_n(&sheng_power_mode, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_power_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_power_mode, "I",
+            "Sheng platform power mode (0=auto, 1=low, 2=high)");
+
+static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_charge_limit_pct) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_charge_limit_pct, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || !sheng_power_charge_limit_valid((uint32_t)value)) return EINVAL;
+  __atomic_store_n(&sheng_charge_limit_pct, (uint32_t)value, __ATOMIC_RELEASE);
+  if (sheng_battery_charge_limit_refresh) sheng_battery_charge_limit_refresh();
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_charge_limit, "I",
+            "Opt-in battery charge limit percent (0=off, 60..95)");
+
+static int unixnu_kb_backlight SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_kb_backlight_level) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_kb_backlight_level, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || !sheng_power_kb_backlight_valid((uint32_t)value)) return EINVAL;
+  __atomic_store_n(&sheng_kb_backlight_level, (uint32_t)value, __ATOMIC_RELEASE);
+  if (sheng_kb_backlight_apply) sheng_kb_backlight_apply((uint32_t)value);
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_kb_backlight, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_kb_backlight, "I",
+            "Keyboard cover backlight level (0..100)");
+
+static int unixnu_led_mode SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_led_mode) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_led_mode, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || !sheng_power_led_mode_valid((uint32_t)value)) return EINVAL;
+  __atomic_store_n(&sheng_led_mode, (uint32_t)value, __ATOMIC_RELEASE);
+  if (sheng_led_refresh) sheng_led_refresh();
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_led_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_led_mode, "I",
+            "Front privacy green LED mode (0=auto, 1=off, 2=on)");
+
+static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  const uint32_t mode = sheng_power_read_mode();
+  const uint32_t mask = sheng_power_read_settings();
+  const uint32_t charge_limit = sheng_power_read_charge_limit();
+  const uint32_t kb_bl = sheng_power_read_kb_backlight();
+  const uint32_t led = sheng_power_read_led_mode();
+  const uint32_t ac = (mask & SHENG_PM_BIT_AC_CONNECTED) ? 1u : 0u;
+  const uint32_t panel_off = &native_legacy_panel_off ? __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) : 0u;
+  const uint32_t sleeping = &sheng_system_sleeping ? __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) : 0u;
+  const int32_t stage = &sheng_power_policy_stats ? __atomic_load_n(&sheng_power_policy_stats[0], __ATOMIC_RELAXED) : 0;
+  const int32_t callbacks = &sheng_power_policy_stats ? __atomic_load_n(&sheng_power_policy_stats[1], __ATOMIC_RELAXED) : 0;
+  char text[256];
+  const int n = snprintf(text, sizeof text,
+                         "mode=%u mask=0x%x charge_limit=%u kb_bl=%u led=%u ac=%u panel_off=%u sleep=%u stage=%d cb=%d\n",
+                         mode, mask, charge_limit, kb_bl, led, ac, panel_off, sleeping, stage, callbacks);
+  if (n <= 0) return ENOTSUP;
+  const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
+  return SYSCTL_OUT(req, text, len + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pm_settings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pm_settings, "A",
+            "Sheng power policy mode, IOPM settings mask, and live power state");
+
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
  * reads one fixed file and stops after two minutes; ordinary boots do no I/O. */

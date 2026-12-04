@@ -23,6 +23,7 @@ extern "C" {
 #include "ShengSleep.h"
 #include "TouchBoard.h"
 }
+#include "ShengPowerPolicy.h"
 
 // ArmCpuSleep.h's layout, declared here: the board does not build against the driver's headers.
 struct armcpu_sleep_board {
@@ -79,7 +80,10 @@ void prepare() {
     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) gSaved[i] = sheng_sleep_pin_usable(i) ? *reg(i, kIntrCfg) : 0;
     sheng_sleep_tlmm_keep(gSaved, gAsleep);
     // Closed as the sleep began, or now: a sleep again from a dark wake gets no will-sleep notification.
-    gAsleep[SHENG_SLEEP_LID_GPIO] = sheng_sleep_lid_cfg(gSaved[SHENG_SLEEP_LID_GPIO], gLidClosedAtSleep || lidClosed());
+    // Honor IOPMrootDomain WakeOnClamshell setting: when disabled, mask the lid pin interrupt while asleep.
+    const uint32_t lidArmedCfg = sheng_sleep_lid_cfg(gSaved[SHENG_SLEEP_LID_GPIO], gLidClosedAtSleep || lidClosed());
+    gAsleep[SHENG_SLEEP_LID_GPIO] = sheng_power_lid_sleep_cfg(gSaved[SHENG_SLEEP_LID_GPIO], lidArmedCfg,
+                                                              SHENG_SLEEP_INTR_ENABLE, sheng_power_read_settings());
     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
         if (sheng_sleep_pin_usable(i) && gAsleep[i] != gSaved[i]) *reg(i, kIntrCfg) = gAsleep[i];
     }
@@ -92,7 +96,7 @@ void prepare() {
 
 int shouldWake(uint32_t intid) {
     if (intid == SHENG_SLEEP_LID_INTID) {
-        if (!lidClosed()) {gSource = ShengWakeLid; return 1;}
+        if (sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL) && !lidClosed()) {gSource = ShengWakeLid; return 1;}
         *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
         barrier();
         sheng_sleep_stats[4] = sheng_sleep_stats[4] + 1;
@@ -133,14 +137,20 @@ uint64_t counterMs(uint64_t ticks) {
 IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
     IOPMrootDomain *root = IOService::getPMRootDomain();
     switch (message) {
-    case kIOMessageSystemWillSleep:
+    case kIOMessageSystemWillSleep: {
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+        if (sheng_audio_sleep_quiesce) sheng_audio_sleep_quiesce();
+        if (sheng_bt_sleep_quiesce) sheng_bt_sleep_quiesce();
+        if (sheng_gpu_sleep_quiesce) sheng_gpu_sleep_quiesce();
+        if (sheng_cpufreq_sleep_quiesce) sheng_cpufreq_sleep_quiesce();
         if (sheng_wifi_awdl_sleep_quiesce) sheng_wifi_awdl_sleep_quiesce();
         gLidClosedAtSleep = lidClosed();
+        const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
         IOLog("sheng sleep: sleeping, lid %s; wakes by lid %s, power key %s\n", gLidClosedAtSleep ? "closed" : "open",
-              lidArmed() ? "yes" : "NO", powerArmed() ? "yes" : "NO");
+              (lidArmed() && wakeOnLid) ? "yes" : "NO", powerArmed() ? "yes" : "NO");
         break;
+    }
     case kIOMessageSystemWillNotSleep:
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         break;
@@ -191,6 +201,8 @@ void sleepThread(void *, wait_result_t) {
 }  // namespace
 
 extern "C" void sheng_sleep_probe(void) {
+    if (sheng_power_policy_probe) sheng_power_policy_probe();
+    if (sheng_led_probe) sheng_led_probe();
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("platform-sleep", &enabled, sizeof enabled) || enabled != 1 || sheng_sleep_stats[0]) return;
     sheng_sleep_stats[0] = 1;

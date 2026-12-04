@@ -28,6 +28,7 @@
 #include <pexpert/pexpert.h>
 #include "GeniI2c.h"
 #include "LidClamshell.h"
+#include "ShengPowerPolicy.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -290,7 +291,6 @@ class ShengBacklight : public IOService {
     // dark until the display shows frames again (wakeFired). Returning at once with the notification's returnValue left 0 acknowledges
     // it; the timers carry the change, so this never waits.
     static IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_t) {
-        if (message != kIOMessageSystemWillSleep && message != kIOMessageSystemHasPoweredOn) return kIOReturnSuccess;
         if (message == kIOMessageSystemWillSleep) {
             __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gSystemAsleep, 1u, __ATOMIC_RELEASE);
@@ -298,6 +298,14 @@ class ShengBacklight : public IOService {
             if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
             return kIOReturnSuccess;
         }
+        if (message == kIOMessageSystemWillNotSleep) {
+            __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gSystemAsleep, 0u, __ATOMIC_RELEASE);
+            IOLog("sheng backlight: sleep cancelled, restoring panel level\n");
+            if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
+            return kIOReturnSuccess;
+        }
+        if (message != kIOMessageSystemHasPoweredOn) return kIOReturnSuccess;
         bool counted = false;
         gWakeFrames = shownFrames(counted);
         gWakeAt = now();
@@ -310,9 +318,10 @@ class ShengBacklight : public IOService {
     }
 #endif
     void setLevel(uint32_t value) {
-        target = lid_backlight_level(value, lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
-                                                              __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0,
-                                                              __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0));
+        const uint32_t scaled = sheng_backlight_lpm_scale(value, sheng_power_read_mode());
+        target = lid_backlight_level(scaled, lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
+                                                                __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0,
+                                                                __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0));
         kick(0); kick(1);
         armTick();
     }
@@ -457,8 +466,8 @@ class ShengBacklight : public IOService {
         publish(level);
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
-        // A lid closed before the service was up: the panel goes dark now, with the level read kept as the one shown.
-        if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) setLevel(level);
+        // A lid closed (or Low Power Mode active) before the service was up: apply immediately while keeping level intact.
+        if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) || sheng_power_read_mode() == SHENG_PM_LOW_POWER) setLevel(level);
     }
 public:
     bool startBacklight(const bool usable[2]) {
@@ -498,6 +507,7 @@ public:
     // Q24 fixed-point powers 1.003040572^(2^k) for k = 0..10 avoid floating point in the kernel.
     static uint32_t milliNitsForLevel(uint32_t value) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (value == 0) return 0;
         if (value <= kMinLevel) return kMinNits * 1000;
         if (value >= kMaxLevel) return kMaxNits * 1000;
         static constexpr uint64_t kExpBitQ24[11] = {
@@ -517,8 +527,10 @@ public:
     // Signed 16.16 nits. macOS inverts the KTZ8866 exponential curve so physical luminance tracks requested nits; iPadOS keeps its proportional mapping.
     static uint32_t levelForNits(int32_t fixed) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        // Display-off, sleep and lid-close still darken the panel to 0 via lid_backlight_dark, independently of the visible slider floor.
-        if (fixed <= (int32_t)(kMinNits << 16)) return kMinLevel;
+        // Minimum brightness (0% slider / lowest F1 notch: CoreBrightness sends 0 or LminProduct = kMinNits << 16)
+        // turns the backlight completely off (0), matching display-off/sleep/lid dark. Any strictly higher request
+        // maps onto the visible [kMinLevel..kMaxLevel] exponential-inverse curve.
+        if (fixed <= (int32_t)(kMinNits << 16)) return 0;
         if (fixed >= (int32_t)(kMaxNits << 16)) return kMaxLevel;
         const uint64_t targetMilli = ((uint64_t)(uint32_t)fixed * 1000 + (1ULL << 15)) >> 16;
         uint32_t low = kMinLevel, high = kMaxLevel;
@@ -581,6 +593,11 @@ OSDefineDefaultStructors(ShengBacklight, IOService)
 #else
 OSDefineMetaClassAndStructors(ShengBacklight, IOService)
 #endif
+
+// Re-applies the stored level on the backlight work loop when ShengPowerPolicy changes power mode (e.g. Low Power Mode).
+extern "C" void sheng_backlight_policy_refresh(void) {
+    if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
+}
 
 // The keyboard cover's lid (KeyboardProbe.cpp publishLid, macOS): closed, the panel goes dark; open, it shows the level asked for again.
 // Called from the keyboard thread; the work loop applies it (a timer carries it, as setProperties does a brightness), so this never waits.
