@@ -29,6 +29,7 @@ struct firmware {
     uint8_t gauge_challenge[2][32], adapter_challenge[16];
     uint32_t gauges, verified, pd_verified, vdm;
     int corrupt, non_xiaomi, svid_zeros, pdo2_zeros, host_role_seen, require_host_for_svid;
+    unsigned step, first_pdo2_step, first_host_step, first_svid_step;
 };
 static unsigned answer(struct firmware *f, const uint8_t *request, unsigned bytes, uint8_t *reply) {
     const uint32_t opcode=word(request+8), property=word(request+(bytes==24?16:12));
@@ -65,10 +66,12 @@ static unsigned answer(struct firmware *f, const uint8_t *request, unsigned byte
     if (property==3) value=f->gauges&1;
     else if (property==0xa5) value=(f->gauges>>1)&1;
     else if (property==0x17) {
+        if (!f->first_svid_step) f->first_svid_step=++f->step;
         if (f->require_host_for_svid && !f->host_role_seen) value=0;
         else if (f->svid_zeros>0) {f->svid_zeros--; value=0;}
         else value=f->non_xiaomi?0x8086:0x2717;
     } else if (property==0x19) {
+        if (!f->first_pdo2_step) f->first_pdo2_step=++f->step;
         if (f->pdo2_zeros>0) {f->pdo2_zeros--; value=0;}
         else value=0x2d12c;
     } else if (property==0x1a) value=f->vdm;
@@ -79,7 +82,10 @@ static void complete(ShengChargeAuth *a, struct firmware *f, uint64_t *time) {
     unsigned guard=0; uint64_t now=*time;
     while (a->state!=ChargeDone && a->state!=ChargeFailed && guard++<500) {
         uint8_t request[52], reply[52];
-        if (a->state==ChargeHostRole) {a->host_ready=1; f->host_role_seen=1;}
+        if (a->state==ChargeHostRole) {
+            if (!f->first_host_step) f->first_host_step=++f->step;
+            a->host_ready=1; f->host_role_seen=1;
+        }
         if (now<a->due_ms) now=a->due_ms;
         unsigned bytes=sheng_charge_auth_next(a,now,request);
         if (!bytes) {now++; continue;}
@@ -172,10 +178,18 @@ static void delayed_svid_and_throttle(void) {
     complete(&a,&delayed,&now);
     require(delayed.host_role_seen && a.adapter_verified==1 && a.retries==3,
             "Host-role-first Xiaomi 120W flow did not authenticate after delayed PDO2/SVID");
+    require(delayed.first_pdo2_step>0 && delayed.first_host_step>delayed.first_pdo2_step &&
+            delayed.first_svid_step>delayed.first_host_step,
+            "PR #166 ordering violated: expected PDO2 before Host/DFP before SVID discovery");
     // Diagnostic refresh must be throttled for 30 s after ChargeDone.
     uint8_t request[52];
     sheng_charge_auth_observe(&a,1,6,now+1000);
     require(sheng_charge_auth_next(&a,now+1000,request)==0,"Diagnostics re-ran before 30 s throttle window");
+    // Wake refresh clears the 30 s diagnostic throttle when due_ms is pulled forward.
+    ShengChargeAuth wake_copy=a;
+    wake_copy.due_ms=now+1000;
+    require(sheng_charge_auth_next(&wake_copy,now+1000,request)==24 && wake_copy.state==ChargeDiagnostics,
+            "Wake refresh did not trigger immediate diagnostics");
     require(sheng_charge_auth_next(&a,now+30000,request)==24,"Diagnostics did not run after 30 s throttle window");
     // Permanent PDO2==0 (e.g. Mac/PC 5V port) must stop cleanly without requesting host role.
     struct firmware no_pdo2={.pdo2_zeros=100, .non_xiaomi=1};
