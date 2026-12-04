@@ -120,6 +120,24 @@ static const char d_wifi_log[] BDE_DC = "The WiFi module's last 512 lines";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_log, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_wifi_log, "A",
             d_wifi_log);
 
+// Diagnostic AWDL receive-ring selection variant (awdl=1 only): 0 is the default; 1-3 select a test variant that the WiFi
+// worker applies at its next step and reverts to 0 after 60 s, so a variant that stalls en0 recovers on its own. The
+// counters it is judged by are the "awdl: md" lines of kern.unixnu_wifi_log.
+extern int nw_awdl_diag_rxcfg(int set, int value) __attribute__((weak_import));
+static int unixnu_awdl_rxcfg SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  unsigned awdl = 0;
+  if (!&nw_awdl_diag_rxcfg || !PE_parse_boot_argn("awdl", &awdl, sizeof awdl) || awdl != 1) return ENOTSUP;
+  int value = nw_awdl_diag_rxcfg(0, 0);
+  if (value < 0) return ENOENT;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  return nw_awdl_diag_rxcfg(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_awdl_rxcfg[] BDE_DC = "AWDL receive-ring test variant";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_rxcfg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_awdl_rxcfg, "I", d_awdl_rxcfg);
+
 // One frame of the touch thread (TouchProbe.cpp) as text: its counters, the fingers it tracks and the frame's difference from the
 // reference at every node (TouchDiagExport.h). The read asks for a snapshot and waits up to two seconds for the next frame; idle, the
 // controller sends one about every 1.5 s. Without one in that time the previous snapshot is returned with fresh=0, or ENOENT when
