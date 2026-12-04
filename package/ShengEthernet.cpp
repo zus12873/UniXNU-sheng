@@ -191,10 +191,12 @@ public:
         const bool needAlloc = !eventRingBuffer || !eventRingState;
         IOLockUnlock(lock);
         if (needAlloc) {
+            const IOOptionBits memOpts = static_cast<IOOptionBits>(kIODirectionInOut) |
+                                         static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
             ring = IOBufferMemoryDescriptor::inTaskWithOptions(
-                kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, SHENG_AWDL_IOUC_RING_BYTES, page_size);
+                kernel_task, memOpts, SHENG_AWDL_IOUC_RING_BYTES, page_size);
             state = IOBufferMemoryDescriptor::inTaskWithOptions(
-                kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, SHENG_AWDL_IOUC_STATE_BYTES, page_size);
+                kernel_task, memOpts, SHENG_AWDL_IOUC_STATE_BYTES, page_size);
             if (!ring || !state) {
                 OSSafeReleaseNULL(ring);
                 OSSafeReleaseNULL(state);
