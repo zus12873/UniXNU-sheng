@@ -89,11 +89,11 @@ extern "C" {volatile int32_t native_keyboard_touch_range[4] = {-1, -1, -1, -1};}
 // gen of the last authentication and its ms from the request to the token sent.
 extern "C" {volatile uint32_t native_keyboard_auth[8];}
 extern "C" {volatile uint64_t native_keyboard_last_input_abs;}
+extern "C" {volatile uint32_t sheng_screen_blanked;}
 extern "C" {
 extern volatile uint32_t sheng_audio_mic_active __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
-extern volatile uint32_t sheng_screen_blanked __attribute__((weak_import));
 }
 
 namespace {
@@ -502,7 +502,7 @@ void releaseInputs() {
 }
 
 bool screenExplicitlyBlanked() {
-    return &sheng_screen_blanked && __atomic_load_n(&sheng_screen_blanked, __ATOMIC_ACQUIRE) != 0;
+    return __atomic_load_n(&sheng_screen_blanked, __ATOMIC_ACQUIRE) != 0;
 }
 
 bool displayBlanked() {
