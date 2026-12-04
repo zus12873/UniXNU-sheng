@@ -17,15 +17,20 @@
 // IO80211Interface; without one clocksyncd never gets a clock, and WindowServer (QuartzCore's TimeSync clock) waits on clocksyncd.
 // The WiFi module's own registry classes (WifiNet.cpp) are named like IONetworkingFamily's and cannot register next to them.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/OSAtomic.h>
 #include <libkern/OSKextLib.h>
 #include <pexpert/pexpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include "WifiAwdlIoucRing.h"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-anon-enum-enum-conversion"   // the family's headers mix anonymous enums
 #define __PRIVATE_SPI__   // the shipped family uses IONetworkController's reserved slots 2-5 (outputStart ... networkInterfaceNotification)
@@ -60,8 +65,28 @@ static volatile bool gAwdlEnabled;
 #define SHENG_A80211_IOC_CARD_CAPS         12
 #define SHENG_A80211_IOC_VIRTUAL_IF_CREATE 94
 #define SHENG_A80211_IOC_VIRTUAL_IF_DELETE 95
+#define SHENG_A80211_IOC_GATEWAY_ADDRESS   450
 #define SHENG_A80211_VIRT_ROLE_AWDL        6u
 #define SHENG_A80211_CAPS_EXT_BYTES        23u
+
+static_assert(sizeof(sheng_awdl_iouc_event_meta) == 0x30u, "IO80211 event pipe metadata header size");
+static_assert(sizeof(sheng_awdl_iouc_ring_state) == 8u, "IO80211 event pipe ring state size");
+
+class ShengWifiUserClient;
+static IOLock *gAwdlEventPipeLock = nullptr;
+static ShengWifiUserClient *gAwdlEventPipeClients = nullptr;
+
+static IOLock *awdlEventPipeLock() {
+    IOLock *lock = gAwdlEventPipeLock;
+    if (!lock) {
+        IOLock *created = IOLockAlloc();
+        if (created && !OSCompareAndSwapPtr(nullptr, created, &gAwdlEventPipeLock)) {
+            IOLockFree(created);
+        }
+        lock = gAwdlEventPipeLock;
+    }
+    return lock;
+}
 
 struct sheng_apple80211req_wire {
     char req_if_name[16];
@@ -102,7 +127,10 @@ bool radioAddress(uint8_t m[6]) {
 //      request's name, type and value only: the length of a set's data is the data length in front, that of a get's answer the
 //      output's size.
 //   1  one byte: requests go through this connection
-//   5  one byte: events come through this connection's event pipe (no: the framework then listens on the kernel event socket)
+//   2  async registration: saves OSAsyncReference64 for awdl0 event pipe wakeups
+//   3  initialize awdl0 shared-memory event pipe (ringBuffer + ringState)
+//   4  halt awdl0 event pipe and release async notification port
+//   5  one byte: events come through this connection's event pipe (0 on en0 -> KEV socket; 1 on awdl0 -> IOUC pipe)
 //   7  one byte: the driver is a DriverKit one (no)
 // A set needs the administrator privilege, as the wireless daemon has.
 // The original sandbox profiles of the wireless daemons allow the class IO80211APIUserClient only (IO80211Family's, which is in the
@@ -113,6 +141,13 @@ class ShengWifiUserClient : public IOUserClient {
     enum { kInputSize = 0x3c30, kRequestAt = 0x3c08, kDataAt = 8, kDataMax = 0x3c00 };
     bool administrator = false;
     bool isAwdl = false;
+    IOBufferMemoryDescriptor *eventRingBuffer = nullptr;
+    IOBufferMemoryDescriptor *eventRingState = nullptr;
+    OSAsyncReference64 eventAsyncRef = {};
+    bool eventHaveAsyncRef = false;
+    bool eventPipeRegistered = false;
+    uint16_t eventSeq = 0;
+    ShengWifiUserClient *eventPipeNext = nullptr;
 public:
     void setIsAwdl(bool value) { isAwdl = value; }
     bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override {
@@ -120,7 +155,143 @@ public:
         administrator = clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
         return true;
     }
-    IOReturn clientClose() override { terminate(); return kIOReturnSuccess; }
+    void haltEventPipe() {
+        OSAsyncReference64 oldRef = {};
+        bool releaseOld = false;
+        IOLock *lock = gAwdlEventPipeLock;
+        if (lock) {
+            IOLockLock(lock);
+            if (eventPipeRegistered) {
+                for (ShengWifiUserClient **cur = &gAwdlEventPipeClients; *cur; cur = &(*cur)->eventPipeNext) {
+                    if (*cur == this) {
+                        *cur = eventPipeNext;
+                        break;
+                    }
+                }
+                eventPipeNext = nullptr;
+                eventPipeRegistered = false;
+            }
+            if (eventHaveAsyncRef) {
+                memcpy(oldRef, eventAsyncRef, sizeof(oldRef));
+                memset(eventAsyncRef, 0, sizeof(eventAsyncRef));
+                eventHaveAsyncRef = false;
+                releaseOld = true;
+            }
+            IOLockUnlock(lock);
+        }
+        if (releaseOld) releaseAsyncReference64(oldRef);
+    }
+    IOReturn initEventPipe() {
+        if (!isAwdl) return kIOReturnUnsupported;
+        IOLock *lock = awdlEventPipeLock();
+        if (!lock) return kIOReturnNoMemory;
+        IOBufferMemoryDescriptor *ring = nullptr;
+        IOBufferMemoryDescriptor *state = nullptr;
+        IOLockLock(lock);
+        const bool needAlloc = !eventRingBuffer || !eventRingState;
+        IOLockUnlock(lock);
+        if (needAlloc) {
+            ring = IOBufferMemoryDescriptor::inTaskWithOptions(
+                kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, SHENG_AWDL_IOUC_RING_BYTES, page_size);
+            state = IOBufferMemoryDescriptor::inTaskWithOptions(
+                kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, SHENG_AWDL_IOUC_STATE_BYTES, page_size);
+            if (!ring || !state) {
+                OSSafeReleaseNULL(ring);
+                OSSafeReleaseNULL(state);
+                return kIOReturnNoMemory;
+            }
+        }
+        IOLockLock(lock);
+        if (!eventRingBuffer && ring) {
+            eventRingBuffer = ring;
+            ring = nullptr;
+        }
+        if (!eventRingState && state) {
+            eventRingState = state;
+            state = nullptr;
+        }
+        if (eventRingBuffer) memset(eventRingBuffer->getBytesNoCopy(), 0, eventRingBuffer->getLength());
+        if (eventRingState) memset(eventRingState->getBytesNoCopy(), 0, eventRingState->getLength());
+        eventSeq = 0;
+        if (!eventPipeRegistered) {
+            eventPipeNext = gAwdlEventPipeClients;
+            gAwdlEventPipeClients = this;
+            eventPipeRegistered = true;
+        }
+        IOLockUnlock(lock);
+        OSSafeReleaseNULL(ring);
+        OSSafeReleaseNULL(state);
+        return kIOReturnSuccess;
+    }
+    IOReturn registerEventAsync(IOExternalMethodArguments *args) {
+        if (!isAwdl) return kIOReturnUnsupported;
+        if (!args || !args->asyncReference || args->asyncWakePort == MACH_PORT_NULL) return kIOReturnBadArgument;
+        IOLock *lock = awdlEventPipeLock();
+        if (!lock) return kIOReturnNoMemory;
+        OSAsyncReference64 nextRef = {};
+        const uint32_t count = args->asyncReferenceCount < kOSAsyncRef64Count ? args->asyncReferenceCount : kOSAsyncRef64Count;
+        memcpy(nextRef, args->asyncReference, count * sizeof(io_user_reference_t));
+        OSAsyncReference64 oldRef = {};
+        bool releaseOld = false;
+        IOLockLock(lock);
+        if (eventHaveAsyncRef) {
+            memcpy(oldRef, eventAsyncRef, sizeof(oldRef));
+            releaseOld = true;
+        }
+        memcpy(eventAsyncRef, nextRef, sizeof(eventAsyncRef));
+        eventHaveAsyncRef = true;
+        if (!eventPipeRegistered && eventRingBuffer && eventRingState) {
+            eventPipeNext = gAwdlEventPipeClients;
+            gAwdlEventPipeClients = this;
+            eventPipeRegistered = true;
+        }
+        IOLockUnlock(lock);
+        if (releaseOld) releaseAsyncReference64(oldRef);
+        return kIOReturnSuccess;
+    }
+    void pushAwdlEventLocked(uint32_t code, const void *payload, size_t length, uint64_t sec, uint64_t usec) {
+        if (!eventRingBuffer || !eventRingState) return;
+        uint8_t *ring = static_cast<uint8_t *>(eventRingBuffer->getBytesNoCopy());
+        auto *state = static_cast<volatile sheng_awdl_iouc_ring_state *>(eventRingState->getBytesNoCopy());
+        if (!ring || !state) return;
+        if (sheng_awdl_iouc_ring_write(ring, static_cast<uint32_t>(eventRingBuffer->getLength()),
+                                       state, &eventSeq, code, "awdl0", payload, length, sec, usec) &&
+            eventHaveAsyncRef) {
+            sendAsyncResult64WithOptions(eventAsyncRef, kIOReturnSuccess, nullptr, 0, kIOUserNotifyOptionCanDrop);
+        }
+    }
+    ShengWifiUserClient *nextEventPipeClient() const { return eventPipeNext; }
+    IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override {
+        if (!isAwdl || !options || !memory) return kIOReturnUnsupported;
+        IOLock *lock = gAwdlEventPipeLock;
+        if (!lock) return kIOReturnNotReady;
+        IOReturn rc = kIOReturnBadArgument;
+        IOLockLock(lock);
+        if (type == 1 && eventRingBuffer) {
+            *options = kIOMapReadOnly;
+            eventRingBuffer->retain();
+            *memory = eventRingBuffer;
+            rc = kIOReturnSuccess;
+        } else if (type == 2 && eventRingState) {
+            *options = 0;
+            eventRingState->retain();
+            *memory = eventRingState;
+            rc = kIOReturnSuccess;
+        }
+        IOLockUnlock(lock);
+        return rc;
+    }
+    IOReturn clientClose() override {
+        haltEventPipe();
+        terminate();
+        return kIOReturnSuccess;
+    }
+    void free() override {
+        haltEventPipe();
+        OSSafeReleaseNULL(eventRingBuffer);
+        OSSafeReleaseNULL(eventRingState);
+        IOUserClient::free();
+    }
     static IOReturn answerByte(IOExternalMethodArguments *args, uint8_t value) {
         if (!args->structureOutput || args->structureOutputSize < 1) return kIOReturnBadArgument;
         *static_cast<uint8_t *>(args->structureOutput) = value;
@@ -169,7 +340,9 @@ public:
                         if (length >= 16) memcpy(&role, input + kDataAt + 12, 4);
                         else memcpy(&role, input + kRequestAt + 20, 4);
                         result = (role == SHENG_A80211_VIRT_ROLE_AWDL) ? 0 : EOPNOTSUPP;
-                    } else if (!isAwdl && gAwdlEnabled && set && reqType == SHENG_A80211_IOC_VIRTUAL_IF_DELETE) {
+                    } else if (!isAwdl && gAwdlEnabled && set &&
+                               (reqType == SHENG_A80211_IOC_VIRTUAL_IF_DELETE ||
+                                reqType == SHENG_A80211_IOC_GATEWAY_ADDRESS)) {
                         result = 0;
                     } else {
                         result = static_cast<IOReturn>(handler(code, input + kRequestAt, input + kDataAt, length));
@@ -215,7 +388,14 @@ public:
         switch (selector) {
         case 0: return request(args);
         case 1: return answerByte(args, 1);
-        case 5: case 7: return answerByte(args, 0);
+        case 2: return registerEventAsync(args);
+        case 3: return initEventPipe();
+        case 4:
+            if (!isAwdl) return kIOReturnUnsupported;
+            haltEventPipe();
+            return kIOReturnSuccess;
+        case 5: return answerByte(args, isAwdl ? 1 : 0);
+        case 7: return answerByte(args, 0);
         default: return kIOReturnUnsupported;
         }
     }
@@ -243,7 +423,9 @@ public:
                     }
                     return (role == SHENG_A80211_VIRT_ROLE_AWDL) ? 0 : EOPNOTSUPP;
                 }
-                if (cmd == SHENG_SIOCSA80211 && rq->req_type == SHENG_A80211_IOC_VIRTUAL_IF_DELETE) {
+                if (cmd == SHENG_SIOCSA80211 &&
+                    (rq->req_type == SHENG_A80211_IOC_VIRTUAL_IF_DELETE ||
+                     rq->req_type == SHENG_A80211_IOC_GATEWAY_ADDRESS)) {
                     return 0;
                 }
                 if (cmd == SHENG_SIOCGA80211 && rq->req_type == SHENG_A80211_IOC_CARD_CAPS) {
@@ -501,6 +683,19 @@ extern "C" bool sheng_ethernet_awdl_mac(uint8_t out[6])
     if (!controller || !out) return false;
     controller->copyAddress(out);
     return true;
+}
+extern "C" void sheng_ethernet_awdl_post_event(uint32_t code, const void *payload, size_t length)
+{
+    IOLock *lock = gAwdlEventPipeLock;
+    if (!lock) return;
+    clock_sec_t sec = 0;
+    clock_usec_t usec = 0;
+    clock_get_calendar_microtime(&sec, &usec);
+    IOLockLock(lock);
+    for (ShengWifiUserClient *c = gAwdlEventPipeClients; c; c = c->nextEventPipeClient()) {
+        c->pushAwdlEventLocked(code, payload, length, static_cast<uint64_t>(sec), static_cast<uint64_t>(usec));
+    }
+    IOLockUnlock(lock);
 }
 
 // The board entry (LegacyDisplayProbe.cpp's late probes), macOS only: ethernet=1.

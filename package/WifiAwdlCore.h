@@ -14,6 +14,7 @@
 #include "WifiScan.h"
 #include "WifiScanResult.h"
 #include "WifiLink.h"
+#include "WifiAwdlIoucRing.h"
 
 #ifdef __cplusplus
 extern "C" {

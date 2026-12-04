@@ -299,6 +299,103 @@ int main() {
   CHECK(st.sleeping == 0u);
   CHECK(drv.events.size() == 1u && drv.events[0] == SHENG_A80211_EV_DRIVER_AVAILABLE);
 
+  // 11. IO80211 IOUC event pipe ring layout, wraparound 'P' padding, consumer roundtrip, and bounds hardening.
+  static_assert(sizeof(sheng_awdl_iouc_event_meta) == 0x30u, "IOUC event metadata must be 48 bytes");
+  static_assert(offsetof(sheng_awdl_iouc_event_meta, state) == 0x00u, "state offset");
+  static_assert(offsetof(sheng_awdl_iouc_event_meta, flags) == 0x04u, "flags offset");
+  static_assert(offsetof(sheng_awdl_iouc_event_meta, sequence) == 0x06u, "sequence offset");
+  static_assert(offsetof(sheng_awdl_iouc_event_meta, timestamp_sec) == 0x08u, "timestamp_sec offset");
+  static_assert(offsetof(sheng_awdl_iouc_event_meta, timestamp_usec) == 0x10u, "timestamp_usec offset");
+  static_assert(offsetof(sheng_awdl_iouc_event_meta, payload_length) == 0x18u, "payload_length offset");
+  static_assert(offsetof(sheng_awdl_iouc_event_meta, padding) == 0x1au, "padding offset");
+  static_assert(offsetof(sheng_awdl_iouc_event_meta, event_code) == 0x1cu, "event_code offset");
+  static_assert(offsetof(sheng_awdl_iouc_event_meta, ifname) == 0x20u, "ifname offset");
+  {
+    constexpr uint32_t kTestRing = 4096u;
+    uint8_t ring[kTestRing];
+    memset(ring, 0xaa, sizeof(ring));
+    volatile sheng_awdl_iouc_ring_state rstate = { 0u, 0u };
+    uint16_t seq = 0u;
+
+    auto consume_one = [&](uint32_t &out_code, uint16_t &out_seq, std::vector<uint8_t> &out_payload) -> bool {
+      uint32_t r = rstate.read_offset;
+      const uint32_t w = rstate.write_offset;
+      while (r != w) {
+        uint32_t word = 0u;
+        memcpy(&word, ring + r, 4u);
+        if (word == SHENG_AWDL_IOUC_STATE_PAD || (kTestRing - r) < sizeof(sheng_awdl_iouc_event_meta)) {
+          r = (r + 4u) % kTestRing;
+          rstate.read_offset = r;
+          continue;
+        }
+        sheng_awdl_iouc_event_meta m{};
+        memcpy(&m, ring + r, sizeof(m));
+        CHECK(m.state == SHENG_AWDL_IOUC_STATE_VALID);
+        CHECK(strcmp(m.ifname, "awdl0") == 0);
+        CHECK(((m.payload_length + m.padding) & 3u) == 0u);
+        CHECK(r + sizeof(m) + m.payload_length + m.padding <= kTestRing);
+        out_code = m.event_code;
+        out_seq = m.sequence;
+        out_payload.assign(ring + r + sizeof(m), ring + r + sizeof(m) + m.payload_length);
+        for (uint16_t p = 0; p < m.padding; ++p) {
+          CHECK(ring[r + sizeof(m) + m.payload_length + p] == 0u);
+        }
+        r = (r + static_cast<uint32_t>(sizeof(m)) + m.payload_length + m.padding) % kTestRing;
+        rstate.read_offset = r;
+        return true;
+      }
+      return false;
+    };
+
+    // Stream 120 variable-sized events across multiple wraparounds (exercises 'P' tail padding & exact-end wrap).
+    const size_t lens[] = { 0u, 1u, 2u, 3u, 4u, 7u, 19u, 64u, 113u };
+    for (int i = 0; i < 120; ++i) {
+      const size_t plen = lens[i % (sizeof(lens) / sizeof(lens[0]))];
+      std::vector<uint8_t> p(plen);
+      for (size_t j = 0; j < plen; ++j) p[j] = static_cast<uint8_t>((i * 13 + j) & 0xff);
+      CHECK(sheng_awdl_iouc_ring_write(ring, kTestRing, &rstate, &seq,
+                                       static_cast<uint32_t>(40 + (i % 16)), "awdl0",
+                                       plen ? p.data() : nullptr, plen,
+                                       1700000000ULL + static_cast<uint64_t>(i), 123456ULL) == 1);
+      uint32_t got_code = 0u;
+      uint16_t got_seq = 0u;
+      std::vector<uint8_t> got_p;
+      CHECK(consume_one(got_code, got_seq, got_p));
+      CHECK(got_code == static_cast<uint32_t>(40 + (i % 16)));
+      CHECK(got_seq == static_cast<uint16_t>(i + 1));
+      CHECK(got_p == p);
+    }
+    CHECK(rstate.read_offset == rstate.write_offset);
+
+    // Full-ring rejection must not corrupt unread entries or advance write_offset onto read_offset.
+    rstate.read_offset = 0u;
+    rstate.write_offset = 0u;
+    int queued = 0;
+    uint8_t chunk[200];
+    memset(chunk, 0x5a, sizeof(chunk));
+    while (sheng_awdl_iouc_ring_write(ring, kTestRing, &rstate, &seq, 46u, "awdl0", chunk, sizeof(chunk), 1ULL, 2ULL) == 1) {
+      queued++;
+      CHECK(queued <= 32);
+    }
+    CHECK(queued >= 15);
+    CHECK(rstate.write_offset != rstate.read_offset);
+    int drained = 0;
+    uint32_t dc = 0u; uint16_t ds = 0u; std::vector<uint8_t> dp;
+    while (consume_one(dc, ds, dp)) {
+      CHECK(dc == 46u && dp.size() == sizeof(chunk));
+      drained++;
+    }
+    CHECK(drained == queued);
+
+    // Untrusted userspace corruption / oversized payload rejection.
+    rstate.read_offset = kTestRing + 4u;
+    CHECK(sheng_awdl_iouc_ring_write(ring, kTestRing, &rstate, &seq, 1u, "awdl0", nullptr, 0u, 0ULL, 0ULL) == 0);
+    rstate.read_offset = 3u;
+    CHECK(sheng_awdl_iouc_ring_write(ring, kTestRing, &rstate, &seq, 1u, "awdl0", nullptr, 0u, 0ULL, 0ULL) == 0);
+    rstate.read_offset = 0u; rstate.write_offset = 0u;
+    CHECK(sheng_awdl_iouc_ring_write(ring, kTestRing, &rstate, &seq, 1u, "awdl0", chunk, SHENG_AWDL_IOUC_MAX_PAYLOAD + 1u, 0ULL, 0ULL) == 0);
+  }
+
   printf("PASS: check-wifi-awdl-host (%d checks, sleep-ack=%lld ms)\n", g_checks, (long long)elapsed_ms);
   return 0;
 }
@@ -343,6 +440,8 @@ def main():
         raise SystemExit("FAIL: WifiAwdl.cpp must increment RX ifnet stats on successful ifnet_input")
     if "nw_wifi_bss_count()" not in awdl_src:
         raise SystemExit("FAIL: WifiAwdl.cpp opsCountryGet must inspect 802.11d Country IEs from cached BSSes")
+    if "sheng_ethernet_awdl_post_event(code, payload, length);" not in awdl_src:
+        raise SystemExit("FAIL: WifiAwdl.cpp postAwdlEvent must push events to the awdl0 IOUC event pipe")
 
     eth_src = (ROOT / "package/ShengEthernet.cpp").read_text()
     if '"IO80211VirtualInterfaceRole", "AirLink"' not in eth_src:
@@ -353,6 +452,12 @@ def main():
         raise SystemExit("FAIL: ShengEthernet.cpp must gate en0 AWDL caps/VIF hooks strictly on gAwdlEnabled (awdl=1)")
     if "setSelectedMedium(medium)" not in eth_src:
         raise SystemExit("FAIL: ShengEthernet.cpp must call setSelectedMedium(medium) so SIOCGIFMEDIA reports IFM_IEEE80211")
+    if "case 5: return answerByte(args, isAwdl ? 1 : 0);" not in eth_src:
+        raise SystemExit("FAIL: ShengEthernet.cpp selector 5 must enable IOUC event pipe on awdl0 only")
+    if "clientMemoryForType(" not in eth_src or "sheng_ethernet_awdl_post_event(" not in eth_src:
+        raise SystemExit("FAIL: ShengEthernet.cpp must implement clientMemoryForType and sheng_ethernet_awdl_post_event")
+    if "SHENG_A80211_IOC_GATEWAY_ADDRESS" not in eth_src:
+        raise SystemExit("FAIL: ShengEthernet.cpp must accept APPLE80211_IOC_GATEWAY_ADDRESS (450) SET on en0 when awdl=1")
     if re.search(r"\bvirtual\b", eth_src):
         raise SystemExit("FAIL: ShengEthernet.cpp must not declare new virtual methods (vtable ABI lock)")
     print("PASS: WifiAwdl.cpp & ShengEthernet.cpp static invariants check")

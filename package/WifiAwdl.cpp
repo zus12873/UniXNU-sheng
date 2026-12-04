@@ -37,6 +37,7 @@ extern "C" bool sheng_ethernet_awdl_attach(int (*output)(mbuf_t), int (*request)
 extern "C" void sheng_ethernet_awdl_link(bool up);
 extern "C" ifnet_t sheng_ethernet_awdl_ifnet(void);
 extern "C" bool sheng_ethernet_awdl_mac(uint8_t out[6]);
+extern "C" void sheng_ethernet_awdl_post_event(uint32_t code, const void *payload, size_t length);
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" void sheng_wifi_wake(void);
 extern "C" int sheng_awdl_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
@@ -87,6 +88,7 @@ void postAwdlEvent(void *, uint32_t code, const void *payload, size_t length) {
   }
   const int error = sheng_awdl_kev_post(&msg);
   if (error) awdlLog(4, "wifi-awdl: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
+  sheng_ethernet_awdl_post_event(code, payload, length);
 }
 
 int opsConfigure(void *, int enable, uint32_t oper_mode, const uint8_t *mac) {
