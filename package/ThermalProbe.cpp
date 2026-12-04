@@ -63,17 +63,18 @@ bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);
 }
 
 namespace {
-constexpr uint64_t kDomainBase[3] = {0x17d91000, 0x17d92000, 0x17d93000};
-constexpr unsigned kDomainFirstCpu[3] = {0, 3, 7}, kDomainCpus[3] = {3, 4, 1};
+static const uint64_t kDomainBase[3] SHENG_THERMAL_RO_CONST = {0x17d91000, 0x17d92000, 0x17d93000};
+static const unsigned kDomainFirstCpu[3] SHENG_THERMAL_RO_CONST = {0, 3, 7};
+static const unsigned kDomainCpus[3] SHENG_THERMAL_RO_CONST = {3, 4, 1};
 constexpr unsigned kCpus = 8;
 constexpr uint32_t kRegEnable = 0x0, kRegDomainState = 0x20, kRegDcvsCtrl = 0xb0, kRegFreqLut = 0x100, kRegPerfState = 0x320;
-constexpr uint32_t kRegNearIntrClr[3] = {0x300, 0x304, 0x30c};
+static const uint32_t kRegNearIntrClr[3] SHENG_THERMAL_RO_CONST = {0x300, 0x304, 0x30c};
 constexpr unsigned kLutEntries = 40;
 constexpr uint32_t kXoKHz = 19200;
 // The distributor's set-pending register that holds interrupt IDs 32 to 63, and the three limit interrupts in it (SPI n is ID 32 + n).
 constexpr uint64_t kGicd = 0x17100000;
 constexpr uint32_t kGicdIspendr1 = 0x204;
-constexpr unsigned kLimitSpi[3] = {30, 31, 19};
+static const unsigned kLimitSpi[3] SHENG_THERMAL_RO_CONST = {30, 31, 19};
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 Window gTm[THERMAL_CONTROLLERS], gSrot[THERMAL_CONTROLLERS], gDomain[3], gGicd;

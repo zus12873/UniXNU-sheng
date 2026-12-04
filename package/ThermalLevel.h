@@ -59,11 +59,11 @@ static const char *const thermal_level_name[5] = {"nominal", "moderate", "heavy"
  * can neither raise the level nor hold it up. */
 enum {THERMAL_LEVEL_INPUTS = 4, THERMAL_LEVEL_TRIPS = 3, THERMAL_LEVEL_STALE_ROUNDS = 3};
 struct thermal_level_trip {int32_t mc, hysteresis_mc;};
-static const uint8_t thermal_level_input_group[THERMAL_LEVEL_INPUTS] = {
+static const uint8_t thermal_level_input_group[THERMAL_LEVEL_INPUTS] SHENG_THERMAL_RO_CONST = {
     THERMAL_GROUP_CPU_D0, THERMAL_GROUP_CPU_D1, THERMAL_GROUP_CPU_D2, THERMAL_GROUP_GPU
 };
-static const struct thermal_level_trip thermal_level_cpu_trips[THERMAL_LEVEL_TRIPS] = {{90000, 2000}, {95000, 2000}, {110000, 1000}};
-static const struct thermal_level_trip thermal_level_gpu_trips[THERMAL_LEVEL_TRIPS] = {{85000, 1000}, {90000, 1000}, {110000, 1000}};
+static const struct thermal_level_trip thermal_level_cpu_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{90000, 2000}, {95000, 2000}, {110000, 1000}};
+static const struct thermal_level_trip thermal_level_gpu_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{85000, 1000}, {90000, 1000}, {110000, 1000}};
 static inline const struct thermal_level_trip *thermal_level_trips_of(unsigned input)
 {
     return thermal_level_input_group[input] == THERMAL_GROUP_GPU ? thermal_level_gpu_trips : thermal_level_cpu_trips;
@@ -195,24 +195,28 @@ static inline unsigned thermal_level_put_key(char *row, unsigned n, unsigned siz
 static inline unsigned thermal_level_row(char *row, unsigned size, int state, const struct thermal_level_state *s,
                                          const struct thermal_level_use *u)
 {
-    unsigned n = thermal_put(row, 0, size, "[thermal level] st=%d level=%u %s from", state, s->level,
+    static const char fmt_head[] SHENG_THERMAL_RO_CONST = "[thermal level] st=%d level=%u %s from";
+    static const char fmt_stats[] SHENG_THERMAL_RO_CONST = " | n=%u high=%u chg=%u stale=%u | open %u/%u/%u | reads";
+    static const char fmt_counts[] SHENG_THERMAL_RO_CONST = " +%u | count %u list %u | write %u/%u/%u";
+    static const char fmt_other[] SHENG_THERMAL_RO_CONST = " | other %u/%u";
+    unsigned n = thermal_put(row, 0, size, fmt_head, state, s->level,
                              s->level < 5 ? thermal_level_name[s->level] : "?");
     for (unsigned i = 0; i < THERMAL_LEVEL_INPUTS; ++i) {
         n = thermal_put(row, n, size, " %s ", thermal_group_name[thermal_level_input_group[i]]);
         n = thermal_put_degrees(row, n, size, s->mc[i]);
     }
-    n = thermal_put(row, n, size, " | n=%u high=%u chg=%u stale=%u | open %u/%u/%u | reads", s->rounds, s->highest, s->changes, s->stale,
+    n = thermal_put(row, n, size, fmt_stats, s->rounds, s->highest, s->changes, s->stale,
                     u->opens, u->refused, u->closes);
     for (unsigned i = 0; i < THERMAL_LEVEL_CLIENTS; ++i)
         if (u->client[i].reads) n = thermal_put(row, n, size, " %d:%u", u->client[i].pid, u->client[i].reads);
-    n = thermal_put(row, n, size, " +%u | count %u list %u | write %u/%u/%u", u->other_reads, u->counts, u->lists, u->writes, u->write_keys,
+    n = thermal_put(row, n, size, fmt_counts, u->other_reads, u->counts, u->lists, u->writes, u->write_keys,
                     u->bad_writes);
     for (unsigned i = 0; i < THERMAL_LEVEL_WRITTEN; ++i)
         if (u->written[i]) {
             n = thermal_put(row, n, size, " ");
             n = thermal_level_put_key(row, n, size, u->written[i]);
         }
-    return thermal_put(row, n, size, " | other %u/%u", u->unsupported, u->last_unsupported);
+    return thermal_put(row, n, size, fmt_other, u->unsupported, u->last_unsupported);
 }
 
 /* Multi-source thermal fusion: extends CPU/GPU die readings with TSENS CPUSS/OTHER, battery pack
@@ -231,10 +235,10 @@ enum {
 };
 #define THERMAL_LEVEL_CRIT_HOLD_NS UINT64_C(3000000000)
 
-static const struct thermal_level_trip thermal_level_cpuss_trips[THERMAL_LEVEL_TRIPS] = {{90000, 2000}, {95000, 2000}, {108000, 2000}};
-static const struct thermal_level_trip thermal_level_other_trips[THERMAL_LEVEL_TRIPS] = {{85000, 2000}, {92000, 2000}, {105000, 2000}};
-static const struct thermal_level_trip thermal_level_batt_trips[THERMAL_LEVEL_TRIPS]  = {{42000, 1500}, {45000, 1500}, {48000, 1500}};
-static const struct thermal_level_trip thermal_level_chg_trips[THERMAL_LEVEL_TRIPS]   = {{8, 2}, {12, 2}, {15, 2}};
+static const struct thermal_level_trip thermal_level_cpuss_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{90000, 2000}, {95000, 2000}, {108000, 2000}};
+static const struct thermal_level_trip thermal_level_other_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{85000, 2000}, {92000, 2000}, {105000, 2000}};
+static const struct thermal_level_trip thermal_level_batt_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{42000, 1500}, {45000, 1500}, {48000, 1500}};
+static const struct thermal_level_trip thermal_level_chg_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{8, 2}, {12, 2}, {15, 2}};
 
 struct thermal_level_ext_input {
     int32_t batt_mc;        /* battery pack temperature in millidegrees C, or THERMAL_NONE */

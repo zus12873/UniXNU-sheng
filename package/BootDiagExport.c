@@ -15,6 +15,8 @@
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
 
+#define BDE_DC __attribute__((section("__DATA_CONST,__const")))
+
 extern int boot_diag_request;
 extern volatile int boot_diag_status;
 SYSCTL_DECL(_kern);
@@ -38,8 +40,9 @@ static int unixnu_pen_motion SYSCTL_HANDLER_ARGS {
   native_hid_pen_options((unsigned)value,true);
   return 0;
 }
+static const char d_pen_motion[] BDE_DC = "Focus Pen scroll percent and stabilization level";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_motion, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-            NULL, 0, unixnu_pen_motion, "I", "Focus Pen scroll percent and stabilization level");
+            NULL, 0, unixnu_pen_motion, "I", d_pen_motion);
 
 static int unixnu_pen_ble_state SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -49,8 +52,9 @@ static int unixnu_pen_ble_state SYSCTL_HANDLER_ARGS {
   if (&native_hid_pen_ble_telemetry) native_hid_pen_ble_telemetry(state);
   return SYSCTL_OUT(req, state, sizeof state);
 }
+static const char d_pen_ble[] BDE_DC = "Read-only Focus Pen kernel BLE pressure and barrel telemetry";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_ble_state, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
-            NULL, 0, unixnu_pen_ble_state, "S", "Read-only Focus Pen kernel BLE pressure and barrel telemetry");
+            NULL, 0, unixnu_pen_ble_state, "S", d_pen_ble);
 
 static int unixnu_pen_input SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -69,13 +73,16 @@ static int unixnu_pen_input SYSCTL_HANDLER_ARGS {
   sheng_pen_update(sample[0], sample[1]);
   return 0;
 }
+static const char d_pen_input[] BDE_DC = "Local Focus Pen pressure and barrel state";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_input, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED,
-            NULL, 0, unixnu_pen_input, "S", "Local Focus Pen pressure and barrel state");
+            NULL, 0, unixnu_pen_input, "S", d_pen_input);
 #endif
+static const char d_diag_req[] BDE_DC = "Request one enabled diagnostic export";
+static const char d_diag_st[] BDE_DC = "Diagnostic export state";
 SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_request, CTLFLAG_RW | CTLFLAG_LOCKED,
-           &boot_diag_request, 0, "Request one enabled diagnostic export");
+           &boot_diag_request, 0, d_diag_req);
 SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_status, CTLFLAG_RD | CTLFLAG_LOCKED,
-           (int *)&boot_diag_status, 0, "Diagnostic export state");
+           (int *)&boot_diag_status, 0, d_diag_st);
 // The previous run's UFS log (BootLog.c prev_log_copy): its header, message area, newest slots and startup checkpoints, copied before
 // this run's writer first wrote over them; ENOENT when nothing was kept. Read with `sysctl -b kern.unixnu_prev_log > prev.bin` and
 // decode with scripts/read-sheng-log.py --prev prev.bin. Readable by every local user, like the board's other diagnostics.
@@ -87,8 +94,9 @@ static int unixnu_prev_log SYSCTL_HANDLER_ARGS {
   if (!blob) return ENOENT;
   return SYSCTL_OUT(req, blob, boot_log_prev_bytes);
 }
+static const char d_prev_log[] BDE_DC = "The previous run's UFS log, copied before this run's log writer started";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_prev_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_prev_log, "S",
-            "The previous run's UFS log, copied before this run's log writer started");
+            d_prev_log);
 
 // The WiFi module's last 512 lines (WifiProbe.cpp), oldest first, each "<ms since its first line> <level> <text>"; ENOENT before the
 // first. The board log keeps only the lines each 2 s slot had room for. Read with `sysctl -n kern.unixnu_wifi_log`.
@@ -108,8 +116,9 @@ static int unixnu_wifi_log SYSCTL_HANDLER_ARGS {
   IOFreeData(text, capacity);
   return error;
 }
+static const char d_wifi_log[] BDE_DC = "The WiFi module's last 512 lines";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_log, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_wifi_log, "A",
-            "The WiFi module's last 512 lines");
+            d_wifi_log);
 
 // One frame of the touch thread (TouchProbe.cpp) as text: its counters, the fingers it tracks and the frame's difference from the
 // reference at every node (TouchDiagExport.h). The read asks for a snapshot and waits up to two seconds for the next frame; idle, the
@@ -154,8 +163,9 @@ static int unixnu_touch_diag SYSCTL_HANDLER_ARGS {
   if (text) IOFreeData(text, SHENG_TOUCH_DIAG_TEXT);
   return error;
 }
+static const char d_touch_diag[] BDE_DC = "One frame of the touch thread: counters, fingers and the delta of every node";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_touch_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_touch_diag, "A",
-            "One frame of the touch thread: counters, fingers and the delta of every node");
+            d_touch_diag);
 
 // Read-only telemetry for SoftwareAES hardware-key selectors and per-process hv_vmm_present filtering.
 // Read with `sysctl -n kern.unixnu_fairplay_diag`.
@@ -196,8 +206,9 @@ static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
   const size_t length = sheng_fairplay_diag_text(&diag, hide, text, sizeof text);
   return SYSCTL_OUT(req, text, length);
 }
+static const char d_fp_diag[] BDE_DC = "SoftwareAES selector, question and malformed-request counters and vmm-hide telemetry";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fairplay_diag, "A",
-            "SoftwareAES selector, question and malformed-request counters and vmm-hide telemetry");
+            d_fp_diag);
 
 // Read-only telemetry for AppleKeyStoreState selectors, per-user bag handles (< -3) and recent non-wrap calls.
 // Read with `sysctl -n kern.unixnu_aks_diag`.
@@ -266,8 +277,9 @@ static int unixnu_aks_diag SYSCTL_HANDLER_ARGS {
   if (text) IOFreeData(text, SHENG_AKS_DIAG_TEXT);
   return error;
 }
+static const char d_aks_diag[] BDE_DC = "AppleKeyStoreState selector, per-user handle and recent-call telemetry";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_aks_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_aks_diag, "A",
-            "AppleKeyStoreState selector, per-user handle and recent-call telemetry");
+            d_aks_diag);
 
 // Device-tree properties asked for by name and not found (the XNU patch iokit-dt-property-miss-report.patch records the
 // last 64). Read with `sysctl -n kern.unixnu_dt_miss`; empty when the kernel lacks the patch.
@@ -304,8 +316,9 @@ static int unixnu_dt_miss SYSCTL_HANDLER_ARGS {
   if (text) IOFreeData(text, SHENG_DT_MISS_TEXT);
   return error;
 }
+static const char d_dt_miss[] BDE_DC = "Device-tree properties asked for by name and not found";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_dt_miss, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_dt_miss, "A",
-            "Device-tree properties asked for by name and not found");
+            d_dt_miss);
 
 // External-method calls to FairPlayIOKit's user clients (the XNU patch iokit-fairplay-uc-call-report.patch records them).
 // Read with `sysctl -n kern.unixnu_fp_calls`; empty when the kernel lacks the patch.
@@ -352,8 +365,9 @@ static int unixnu_fp_calls SYSCTL_HANDLER_ARGS {
   if (text) IOFreeData(text, SHENG_FP_CALL_TEXT);
   return error;
 }
+static const char d_fp_calls[] BDE_DC = "External-method calls to FairPlayIOKit user clients";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fp_calls, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fp_calls, "A",
-            "External-method calls to FairPlayIOKit user clients");
+            d_fp_calls);
 
 // Read-only live battery, charger and MiPPS auth counters (ShengBattery.cpp); reading never touches hardware or blocks.
 // Read with `sysctl -n kern.unixnu_charger_diag`.
@@ -365,48 +379,58 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   char text[1024];
   size_t at = 0;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
   if (&native_battery_stats) {
+    static const char f_bat[] BDE_DC =
+      "battery: st=%d pct=%d mv=%d ma=%d temp=%d fl=%x cyc=%d ans=%d to=%x ntf=%d usb=%d full=%d design=%d cycles=%d drop=%x refuse=%d\n";
     const volatile int32_t *b = native_battery_stats;
-    int n = snprintf(text + at, sizeof text - at,
-                     "battery: st=%d pct=%d mv=%d ma=%d temp=%d fl=%x cyc=%d ans=%d to=%x ntf=%d usb=%d full=%d design=%d cycles=%d drop=%x refuse=%d\n",
+    int n = snprintf(text + at, sizeof text - at, f_bat,
                      b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (&native_battery_raw) {
+    static const char f_raw[] BDE_DC =
+      "battery-raw: cap=%d g1=%d/%d g2=%d/%d temp=%d cur=%d valid=%x lastto=%d\n";
     const volatile int32_t *r = native_battery_raw;
-    int n = snprintf(text + at, sizeof text - at,
-                     "battery-raw: cap=%d g1=%d/%d g2=%d/%d temp=%d cur=%d valid=%x lastto=%d\n",
+    int n = snprintf(text + at, sizeof text - at, f_raw,
                      r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (&native_charger_stats) {
+    static const char f_chg[] BDE_DC =
+      "charger: on=%d type=%d adap=%d real=%d icl=%d max=%d mv=%d ma=%d st=%d ct=%d lvl=%d fcc=%d w=%d auth=%x lim=%x res=%d\n";
     const volatile int32_t *c = native_charger_stats;
-    int n = snprintf(text + at, sizeof text - at,
-                     "charger: on=%d type=%d adap=%d real=%d icl=%d max=%d mv=%d ma=%d st=%d ct=%d lvl=%d fcc=%d w=%d auth=%x lim=%x res=%d\n",
+    int n = snprintf(text + at, sizeof text - at, f_chg,
                      c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (&native_charger_auth_stats) {
+    static const char f_auth[] BDE_DC =
+      "charger-auth: state=%d attach=%d result=%d last=%d gauges=%x adapter=%d pending=%x read=%d write=%d errors=%d timeout=%d retry=%d host=%d valid=%x\n";
+    static const char f_pd[] BDE_DC =
+      "charger-pd: svid=%x pdo2=%x id=%x apdo=%d watts=%d fast=%d quick=%d pps_ptf=%d fg_fast=%d version=%x adapter_mv=%d adapter_temp=%d\n";
+    static const char f_pump[] BDE_DC =
+      "charger-pumps: ok=%d/%d bus_current=%d/%d bus_voltage=%d battery_voltage=%d\n";
     const volatile int32_t *a = native_charger_auth_stats;
-    int n = snprintf(text + at, sizeof text - at,
-                     "charger-auth: state=%d attach=%d result=%d last=%d gauges=%x adapter=%d pending=%x read=%d write=%d errors=%d timeout=%d retry=%d host=%d valid=%x\n",
+    int n = snprintf(text + at, sizeof text - at, f_auth,
                      a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
-    n = snprintf(text + at, sizeof text - at,
-                 "charger-pd: svid=%x pdo2=%x id=%x apdo=%d watts=%d fast=%d quick=%d pps_ptf=%d fg_fast=%d version=%x adapter_mv=%d adapter_temp=%d\n",
+    n = snprintf(text + at, sizeof text - at, f_pd,
                  a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21], a[28], a[29], a[30], a[31]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
-    n = snprintf(text + at, sizeof text - at,
-                 "charger-pumps: ok=%d/%d bus_current=%d/%d bus_voltage=%d battery_voltage=%d\n",
+    n = snprintf(text + at, sizeof text - at, f_pump,
                  a[22], a[23], a[24], a[25], a[26], a[27]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
+#pragma clang diagnostic pop
   if (!at) return ENOTSUP;
   text[at] = 0;
   return SYSCTL_OUT(req, text, at + 1);
 }
+static const char d_chg_diag[] BDE_DC = "Read-only battery, charger and MiPPS auth telemetry";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_charger_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_charger_diag, "A",
-            "Read-only battery, charger and MiPPS auth telemetry");
+            d_chg_diag);
 
 // The cached CPU sampler is independent of diagnostic export; reading never polls hardware or starts the governor.
 #include "CpuFreqSnapshot.h"
@@ -418,8 +442,10 @@ static int unixnu_cpufreq SYSCTL_HANDLER_ARGS {
   const size_t length = sheng_cpufreq_snapshot_text(text, sizeof text);
   return SYSCTL_OUT(req, text, length);
 }
+static const char d_cpufreq[] __attribute__((unused, section("__DATA_CONST,__const"))) =
+    "Cached EPSS domain state and CPU governor sample (kHz, per mille, nanoseconds)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_cpufreq, "A",
-            "Cached EPSS domain state and CPU governor sample (kHz, per mille, nanoseconds)");
+            d_cpufreq);
 
 // Raw LUT rows are returned from the lock-protected cache; this read path never touches EPSS.
 extern size_t sheng_cpufreq_lut_snapshot_copy(void *, size_t) __attribute__((weak_import));
@@ -431,8 +457,10 @@ static int unixnu_cpufreq_lut SYSCTL_HANDLER_ARGS {
   if (length != sizeof snapshot) return EOVERFLOW;
   return SYSCTL_OUT(req, &snapshot, length);
 }
+static const char d_cpufreq_lut[] __attribute__((unused, section("__DATA_CONST,__const"))) =
+    "Cached raw SM8550 EPSS frequency LUT snapshot, version 2";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_lut, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_cpufreq_lut, "S",
-            "Cached raw SM8550 EPSS frequency LUT snapshot, version 2");
+            d_cpufreq_lut);
 
 extern volatile int32_t native_mic_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_mic_capture[8] __attribute__((weak_import));
@@ -444,18 +472,23 @@ static int unixnu_mic_diag SYSCTL_HANDLER_ARGS {
   const volatile int32_t *m = native_mic_stats;
   const volatile int32_t *c = &native_mic_capture ? native_mic_capture : NULL;
   const int32_t dsp_status = &native_audio_stats ? native_audio_stats[1] : 0;
-  const int n = snprintf(text, sizeof text,
-                         "mic: st=%d prm=%x rail=%d swr=%x link=%x slaves=%x id=%x/%x scp=%x rdto=%d ms=%d dsp=%d\n"
-                         "capture: st=%d status=%d asked=%d back=%d bytes=%d peak=%d mean=%d nonzero=%d\n",
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_mic[] BDE_DC =
+      "mic: st=%d prm=%x rail=%d swr=%x link=%x slaves=%x id=%x/%x scp=%x rdto=%d ms=%d dsp=%d\n"
+      "capture: st=%d status=%d asked=%d back=%d bytes=%d peak=%d mean=%d nonzero=%d\n";
+  const int n = snprintf(text, sizeof text, f_mic,
                          m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[9], m[14], m[15], dsp_status,
                          c ? c[0] : 0, c ? c[1] : 0, c ? c[2] : 0, c ? c[3] : 0,
                          c ? c[4] : 0, c ? c[5] : 0, c ? c[6] : 0, c ? c[7] : 0);
+#pragma clang diagnostic pop
   if (n <= 0) return ENOTSUP;
   const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
   return SYSCTL_OUT(req, text, len + 1);
 }
+static const char d_mic_diag[] BDE_DC = "Read-only microphone bring-up and AudioReach capture status";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_mic_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_mic_diag, "A",
-            "Read-only microphone bring-up and AudioReach capture status");
+            d_mic_diag);
 
 extern volatile uint32_t native_wifi_stats[29] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_mhi[16] __attribute__((weak_import));
@@ -482,8 +515,12 @@ static int unixnu_wifi_diag SYSCTL_HANDLER_ARGS {
   const int err = &nw_wifi_stats ? nw_wifi_stats.last_err : 0;
   const uint32_t lines = &native_wifi_text_n ? native_wifi_text_n : 0;
   const uint32_t notes = &native_wifi_note_n ? native_wifi_note_n : 0;
-  int n = snprintf(text + at, kWifiDiagCap - at,
-                   "wifi: st=%d ep=%08x mhi=%d nw_st=%u scans=%u frames=%u beacons=%u bss=%u err=%d lines=%u notes=%u\n",
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_wifi[] BDE_DC =
+      "wifi: st=%d ep=%08x mhi=%d nw_st=%u scans=%u frames=%u beacons=%u bss=%u err=%d lines=%u notes=%u\n";
+  static const char f_note[] BDE_DC = "note: %.110s\n";
+  int n = snprintf(text + at, kWifiDiagCap - at, f_wifi,
                    st, ep, mhi, nw_st, scans, frames, beacons, bss, err, lines, notes);
   if (n > 0) at += (size_t)n < kWifiDiagCap - at ? (size_t)n : kWifiDiagCap - at - 1;
   if (&nw_wifi_diag_summary && at + 1 < kWifiDiagCap) {
@@ -494,18 +531,20 @@ static int unixnu_wifi_diag SYSCTL_HANDLER_ARGS {
     const uint32_t show = notes > 24 ? 24 : notes;
     const uint32_t start = notes - show;
     for (uint32_t j = start; j < notes && at + 16 < kWifiDiagCap; ++j) {
-      n = snprintf(text + at, kWifiDiagCap - at, "note: %.110s\n", native_wifi_note[j % 128]);
+      n = snprintf(text + at, kWifiDiagCap - at, f_note, native_wifi_note[j % 128]);
       if (n <= 0) break;
       at += (size_t)n < kWifiDiagCap - at ? (size_t)n : kWifiDiagCap - at - 1;
     }
   }
+#pragma clang diagnostic pop
   text[at] = 0;
   const int rc = SYSCTL_OUT(req, text, at + 1);
   IOFreeData(text, kWifiDiagCap);
   return rc;
 }
+static const char d_wifi_diag[] BDE_DC = "Read-only Wi-Fi bring-up, regulatory/5GHz channel state and recent driver notices";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_wifi_diag, "A",
-            "Read-only Wi-Fi bring-up, regulatory/5GHz channel state and recent driver notices");
+            d_wifi_diag);
 
 extern int sheng_fp_status_text(char *, size_t) __attribute__((weak_import));
 static int unixnu_fingerprint SYSCTL_HANDLER_ARGS {
@@ -516,8 +555,9 @@ static int unixnu_fingerprint SYSCTL_HANDLER_ARGS {
   if (n <= 0) return ENOTSUP;
   return SYSCTL_OUT(req, text, (size_t)n + 1);
 }
+static const char d_fp_status[] BDE_DC = "Read-only FPC1020 fingerprint hardware and QSEE channel status";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fingerprint, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fingerprint, "A",
-            "Read-only FPC1020 fingerprint hardware and QSEE channel status");
+            d_fp_status);
 
 #include "ShengPowerPolicy.h"
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
@@ -541,8 +581,9 @@ static int unixnu_power_mode SYSCTL_HANDLER_ARGS {
   else __atomic_store_n(&sheng_power_mode, (uint32_t)value, __ATOMIC_RELEASE);
   return 0;
 }
+static const char d_power_mode[] BDE_DC = "Sheng platform power mode (0=auto, 1=low, 2=high)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_power_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_power_mode, "I",
-            "Sheng platform power mode (0=auto, 1=low, 2=high)");
+            d_power_mode);
 
 static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -557,8 +598,9 @@ static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
   if (sheng_battery_charge_limit_refresh) sheng_battery_charge_limit_refresh();
   return 0;
 }
+static const char d_charge_limit[] BDE_DC = "Opt-in battery charge limit percent (0=off, 60..95)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_charge_limit, "I",
-            "Opt-in battery charge limit percent (0=off, 60..95)");
+            d_charge_limit);
 
 static int unixnu_kb_backlight SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -573,8 +615,9 @@ static int unixnu_kb_backlight SYSCTL_HANDLER_ARGS {
   if (sheng_kb_backlight_apply) sheng_kb_backlight_apply((uint32_t)value);
   return 0;
 }
+static const char d_kb_bl[] BDE_DC = "Keyboard cover backlight level (0..100)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_kb_backlight, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_kb_backlight, "I",
-            "Keyboard cover backlight level (0..100)");
+            d_kb_bl);
 
 static int unixnu_led_mode SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -589,8 +632,9 @@ static int unixnu_led_mode SYSCTL_HANDLER_ARGS {
   if (sheng_led_refresh) sheng_led_refresh();
   return 0;
 }
+static const char d_led_mode[] BDE_DC = "Front privacy green LED mode (0=auto, 1=off, 2=on)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_led_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_led_mode, "I",
-            "Front privacy green LED mode (0=auto, 1=off, 2=on)");
+            d_led_mode);
 
 static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -605,15 +649,20 @@ static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
   const int32_t stage = &sheng_power_policy_stats ? __atomic_load_n(&sheng_power_policy_stats[0], __ATOMIC_RELAXED) : 0;
   const int32_t callbacks = &sheng_power_policy_stats ? __atomic_load_n(&sheng_power_policy_stats[1], __ATOMIC_RELAXED) : 0;
   char text[256];
-  const int n = snprintf(text, sizeof text,
-                         "mode=%u mask=0x%x charge_limit=%u kb_bl=%u led=%u ac=%u panel_off=%u sleep=%u stage=%d cb=%d\n",
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_pm[] BDE_DC =
+      "mode=%u mask=0x%x charge_limit=%u kb_bl=%u led=%u ac=%u panel_off=%u sleep=%u stage=%d cb=%d\n";
+  const int n = snprintf(text, sizeof text, f_pm,
                          mode, mask, charge_limit, kb_bl, led, ac, panel_off, sleeping, stage, callbacks);
+#pragma clang diagnostic pop
   if (n <= 0) return ENOTSUP;
   const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
   return SYSCTL_OUT(req, text, len + 1);
 }
+static const char d_pm_settings[] BDE_DC = "Sheng power policy mode, IOPM settings mask, and live power state";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pm_settings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pm_settings, "A",
-            "Sheng power policy mode, IOPM settings mask, and live power state");
+            d_pm_settings);
 
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
@@ -635,7 +684,8 @@ void boot_cache_loader_log_capture(unsigned now) {
   next_read = now + 4;
   vfs_context_t ctx = vfs_context_kernel();
   vnode_t vp = NULLVP;
-  const char *path = "/private/var/log/com.apple.xpc.launchd/launchd_cache_loader.log";
+  static const char path[] __attribute__((section("__DATA_CONST,__const"))) =
+      "/private/var/log/com.apple.xpc.launchd/launchd_cache_loader.log";
   int error = vnode_open(path, FREAD, 0, 0, &vp, ctx);
   struct vnode_attr va;
   VATTR_INIT(&va); VATTR_WANTED(&va, va_data_size); VATTR_WANTED(&va, va_modify_time);
@@ -651,20 +701,32 @@ void boot_cache_loader_log_capture(unsigned now) {
           IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
       if (!error && resid >= 0 && resid <= length) {
         length -= resid; last_size = va.va_data_size; last_modified = va.va_modify_time;
-        native_wifi_logf(6, "cache-loader-file: size %llu offset %llu bytes %d mtime %llu.%09u", last_size, offset, length,
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+        static const char f_meta[] __attribute__((section("__DATA_CONST,__const"))) =
+            "cache-loader-file: size %llu offset %llu bytes %d mtime %llu.%09u";
+        static const char f_line[] __attribute__((section("__DATA_CONST,__const"))) =
+            "cache-loader-file %u: %.*s";
+        native_wifi_logf(6, f_meta, last_size, offset, length,
             (unsigned long long)last_modified.tv_sec, (unsigned)last_modified.tv_nsec);
         for (int at = 0; at < length;) {
           int n = 0;
           while (at + n < length && n < 76 && buffer[at + n] != '\n') ++n;
-          if (n) native_wifi_logf(6, "cache-loader-file %u: %.*s", (unsigned)(offset + at), n, buffer + at);
+          if (n) native_wifi_logf(6, f_line, (unsigned)(offset + (uint64_t)at), n, buffer + at);
           at += n;
           if (at < length && buffer[at] == '\n') ++at;
         }
+#pragma clang diagnostic pop
       } else if (!error) error = EIO;
     }
   }
   if (vp) vnode_close(vp, FREAD, ctx);
-  if (error != last_error) {last_error = error; native_wifi_logf(6, "cache-loader-file: read status %d", error);}
+  if (error != last_error) {
+    static const char f_err[] __attribute__((section("__DATA_CONST,__const"))) =
+        "cache-loader-file: read status %d";
+    last_error = error;
+    native_wifi_logf(6, f_err, error);
+  }
 }
 
 enum {DiagMaxFiles = 128, DiagPath = 192, DiagDepth = 0, DiagChunk = 256 * 1024, DiagNote = 32768};
@@ -684,7 +746,7 @@ void boot_cache_input_capture(user_addr_t address,uint64_t size) {
   cache_input=data;
   __atomic_store_n(&cache_input_size,(uint32_t)size,__ATOMIC_RELEASE);
 }
-static const char *const cache_paths[]={
+static const char cache_paths[][64] __attribute__((section("__DATA_CONST,__const"))) = {
   "/System/Library/xpc/launchd.plist", "/private/var/ngpu/xpc/launchd.plist",
   "/private/var/log/com.apple.xpc.launchd/launchd_cache_loader.log"
 };
@@ -704,7 +766,7 @@ volatile uint32_t boot_diag_alloc;   // the scan's allocations that failed: 1 th
 static void *latency_data;static uint32_t latency_size;
 enum {LatencyCapacity=16+524288*72};
 
-static const char *const diag_roots[] = {
+static const char diag_roots[][76] BDE_DC = {
   "/private/var/mobile/Library/Caches/com.apple.backboardd/m2v/frames.trace",
   "/private/var/root/Library/Caches/com.apple.backboardd/m2v/frames.trace",
   "/private/var/tmp/NativeAdrenoMetal.trace/frames.trace",
@@ -985,8 +1047,9 @@ static int unixnu_p1disp01 SYSCTL_HANDLER_ARGS {
   IOFreeAligned(buf, Phase1DisplayCapacity);
   return error;
 }
+static const char d_p1disp01[] BDE_DC = "Live snapshot of GopFramebuffer P1DISP01 latch ring (requires phase1-obs=1)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_p1disp01, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_p1disp01, "S",
-            "Live snapshot of GopFramebuffer P1DISP01 latch ring (requires phase1-obs=1)");
+            d_p1disp01);
 
 #define DD_PUT(...) do { \
   if (len + 420 < DispDiagCap) { \
@@ -1156,8 +1219,9 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
   return error;
 }
 #undef DD_PUT
+static const char d_disp_diag[] BDE_DC = "Live GopFramebuffer and Adreno740 telemetry snapshot";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_disp_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_disp_diag, "A",
-            "Live GopFramebuffer and Adreno740 telemetry snapshot");
+            d_disp_diag);
 static uint8_t *shot_data[DiagShots];
 static uint32_t shot_time[DiagShots], shot_index[DiagShots], shot_w, shot_h, shot_taken, shot_first, shot_first_read, shots_kept;
 static void shot_tick(unsigned now) {
@@ -1216,16 +1280,18 @@ static void rings_build(void) {
     static const char f_swap[] BL_DC_STR = "# swap ring: S <us> <event 1 validated 2 fence wait 3 fence passed 4 flip 5 latch 6 retire 7 copy offer 8 blank> <slot or -1> <validated depth> <fences out> <tag> (total %u)\n";
     RT(f_swap, n);
     const uint32_t cap = native_legacy_ring_cap;
+    static const char f_srow[] BL_DC_STR = "S %llu %u %d %u %u %x\n";
     for (uint32_t i = n > cap ? n - cap : 0; i < n; ++i) {
       const uint64_t t = native_legacy_ring[i & (cap - 1)][0], v = native_legacy_ring[i & (cap - 1)][1];
-      RT("S %llu %u %d %u %u %x\n", t, (unsigned)(v >> 56), (int)((v >> 48) & 0xff) - 1, (unsigned)((v >> 40) & 0xff), (unsigned)((v >> 24) & 0xff), (unsigned)(v & 0xffffff));
+      RT(f_srow, t, (unsigned)(v >> 56), (int)((v >> 48) & 0xff) - 1, (unsigned)((v >> 40) & 0xff), (unsigned)((v >> 24) & 0xff), (unsigned)(v & 0xffffff));
     }
     if (&native_legacy_snap_count && native_legacy_snap_count) {
       static const char f_snap[] BL_DC_STR = "# swap snapshot: the 64 events before the first validation to flip over 100 ms\n";
+      static const char f_nrow[] BL_DC_STR = "N %llu %u %d %u %u %x\n";
       RT(f_snap);
       for (unsigned i = 0; i < 64; ++i) {
         const uint64_t t = native_legacy_snap[i][0], v = native_legacy_snap[i][1];
-        RT("N %llu %u %d %u %u %x\n", t, (unsigned)(v >> 56), (int)((v >> 48) & 0xff) - 1, (unsigned)((v >> 40) & 0xff), (unsigned)((v >> 24) & 0xff), (unsigned)(v & 0xffffff));
+        RT(f_nrow, t, (unsigned)(v >> 56), (int)((v >> 48) & 0xff) - 1, (unsigned)((v >> 40) & 0xff), (unsigned)((v >> 24) & 0xff), (unsigned)(v & 0xffffff));
       }
     }
     static const char f_stat[] BL_DC_STR = "# swap stats: validated %u kicks %u refused(transferred %u not ready %u no head %u latch in flight %u) fence waits %u copy %u blank %u flips %u latches %u retires %u slow(>100ms) %u longest %uus total %uus max depth %u\n";
@@ -1237,30 +1303,33 @@ static void rings_build(void) {
   if (&native_adreno_tl_count && &native_adreno_tl_cap && native_adreno_tl_cap) {
     const uint32_t n = native_adreno_tl_count;
     static const char f_gput[] BL_DC_STR = "# gpu timeline: T <fence> <buffers> <submit us> <cp start ticks> <cp end ticks> (19.2 MHz) <level at submit> <ring status 1 attached 2 stamps 4 page 8 acquired 16 read> <pid> <seen retired us> <ring> <priority+1> <gpu role> <ring the CP ran> <switch in flight> <restarts that replayed it> <replay us> (total %u; raw words, zero when the CP wrote nothing)\n";
+    static const char f_trow[] BL_DC_STR = "T %u %u %llu %llu %llu %u %u %d %llu %u %u %u %u %u %u %llu\n";
     RT(f_gput, n);
     const uint32_t cap = native_adreno_tl_cap;
     for (uint32_t i = n > cap ? n - cap : 0; i < n; ++i) {
       const volatile uint64_t *r = native_adreno_tl[i & (cap - 1)];
-      RT("T %u %u %llu %llu %llu %u %u %d %llu %u %u %u %u %u %u %llu\n", (unsigned)(r[0] & 0xffffffffu), (unsigned)((r[0] >> 32) & 0x03ffffffu), r[1], r[2], r[3], (unsigned)(r[4] & 0xffffffffu),
+      RT(f_trow, (unsigned)(r[0] & 0xffffffffu), (unsigned)((r[0] >> 32) & 0x03ffffffu), r[1], r[2], r[3], (unsigned)(r[4] & 0xffffffffu),
          (unsigned)(r[0] >> 58), (int)(r[4] >> 32), r[5], (unsigned)(r[6] & 15), (unsigned)((r[6] >> 4) & 15), (unsigned)((r[6] >> 8) & 255),
          (unsigned)((r[6] >> 16) & 15), (unsigned)((r[6] >> 20) & 15), (unsigned)((r[6] >> 24) & 255), r[7]);
     }
   }
   if (&boot_client_target_count && boot_client_target_count) {
     static const char f_clnt[] BL_DC_STR = "# client sampler targets: C <pid> <shared cache slide hex> <main image address hex> <name> <first seen us> (samples %u, kernel.client.bin)\n";
+    static const char f_crow[] BL_DC_STR = "C %d %x %llx %s %llu\n";
     RT(f_clnt, client_kept);
     for (unsigned i = 0; i < boot_client_target_count && i < 32; ++i) {
       uint64_t seen = 0;
       absolutetime_to_nanoseconds(boot_client_targets[i].seen, &seen);
-      RT("C %d %x %llx %s %llu\n", boot_client_targets[i].pid, boot_client_targets[i].slide, boot_client_targets[i].image, boot_client_targets[i].name, seen / 1000);
+      RT(f_crow, boot_client_targets[i].pid, boot_client_targets[i].slide, boot_client_targets[i].image, boot_client_targets[i].name, seen / 1000);
     }
   }
   {
     // Names of every pid in the allocation and CPU time rings: N <pid> <name>.
     int seen[512]; unsigned seen_n = 0;   // every process that ran: the CPU time ring names them all
+    static const char f_prow[] BL_DC_STR = "N %d %s\n";
     #define NOTE_PID(p_) do {const int p__ = (p_); unsigned k_ = 0; while (k_ < seen_n && seen[k_] != p__) ++k_; \
       if (k_ == seen_n && seen_n < 512 && p__ > 0) {seen[seen_n++] = p__; char nm_[32] = {0}; proc_name(p__, nm_, sizeof nm_); \
-        if (!nm_[0] && &boot_ptime_name && boot_ptime_name(p__)) strlcpy(nm_, boot_ptime_name(p__), sizeof nm_); RT("N %d %s\n", p__, nm_);}} while (0)
+        if (!nm_[0] && &boot_ptime_name && boot_ptime_name(p__)) strlcpy(nm_, boot_ptime_name(p__), sizeof nm_); RT(f_prow, p__, nm_);}} while (0)
     static const char f_pidn[] BL_DC_STR = "# pid names (allocation and CPU time rings): N <pid> <name>; kernel reference boot_diag_shot_tick=%llx (unslides unnest frames)\n";
     RT(f_pidn,
        (unsigned long long)(uintptr_t)&boot_diag_shot_tick);
@@ -1271,15 +1340,16 @@ static void rings_build(void) {
   if (&native_gop_wait_ring_count) {
     const uint32_t n = native_gop_wait_ring_count;
     static const char f_wait[] BL_DC_STR = "# scanout waits that ended without a swap after 100 ms or more (the object waited on is the presenter's swap slot): W <us> <waited ms> <reason 0 deadline 1 interrupted 2 other> <pid> <swap offered> <delivered> <online> <requested ms> (total %u; reasons: deadline %u interrupted %u other %u woken with a swap %u)\n";
+    static const char f_wrow[] BL_DC_STR = "W %llu %llu %u %u %u %u %u %u\n";
     RT(f_wait,
        n, native_gop_wait_reasons[0], native_gop_wait_reasons[1], native_gop_wait_reasons[2], native_gop_wait_reasons[3]);
-#pragma clang diagnostic pop
     for (uint32_t i = n > 64 ? n - 64 : 0; i < n; ++i) {
       const volatile uint64_t *r = native_gop_wait_ring[i & 63];
-      RT("W %llu %llu %u %u %u %u %u %u\n", r[0], (r[1] & 0xffffffffffffffull) / 1000000, (unsigned)(r[1] >> 56), (unsigned)(r[2] & 0xffffffffu), (unsigned)((r[2] >> 32) & 1),
+      RT(f_wrow, r[0], (r[1] & 0xffffffffffffffull) / 1000000, (unsigned)(r[1] >> 56), (unsigned)(r[2] & 0xffffffffu), (unsigned)((r[2] >> 32) & 1),
          (unsigned)((r[2] >> 33) & 1), (unsigned)((r[2] >> 34) & 1), (unsigned)(r[2] >> 40));
     }
   }
+#pragma clang diagnostic pop
 }
 
 // The stream's length (without the 16-byte blob header) for at most budget bytes, after scanning the roots; 0 when nothing could be read.
@@ -1389,7 +1459,7 @@ uint64_t boot_diag_scan(uint64_t budget) {
   vfs_context_t ctx = vfs_context_kernel();
   // dasd aborts on a nil path for this bundle resource: whether the kernel sees it (diag-skipped.txt "resource <path> <errno>").
   {
-    static const char dasd_model[]="/usr/libexec/freezer_app_ranking_model.mlmodelc";
+    static const char dasd_model[] BDE_DC = "/usr/libexec/freezer_app_ranking_model.mlmodelc";
     vnode_t model=NULLVP;const int error=vnode_lookup(dasd_model,0,&model,ctx);
     if(!error)vnode_put(model);
     note("resource",dasd_model,error);

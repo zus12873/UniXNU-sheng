@@ -16,7 +16,13 @@ enum {
     SHENG_GPU_PM_HIGH_POWER = 2u
 };
 
-static const uint32_t sheng_gpu_mhz[SHENG_GPU_TOP + 1u] = {0u, 220u, 295u, 348u, 401u, 475u, 550u, 615u, 680u};
+#ifdef __APPLE__
+#define SHENG_GPU_RO_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define SHENG_GPU_RO_CONST
+#endif
+
+static const uint32_t sheng_gpu_mhz[SHENG_GPU_TOP + 1u] SHENG_GPU_RO_CONST = {0u, 220u, 295u, 348u, 401u, 475u, 550u, 615u, 680u};
 
 typedef struct {
     unsigned floor;             /* Idle floor OPP index [1..SHENG_GPU_TOP], default 3 (348 MHz) */

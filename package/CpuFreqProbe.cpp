@@ -89,8 +89,13 @@ static_assert(sizeof(native_cpufreq_rec) == 32, "cpufreq record");
 enum {kCpuFreqRing = 32768};   // BootDiagExport.c CpuFreqRing
 
 namespace {
-constexpr uint64_t kDomainBase[3] = {0x17d91000, 0x17d92000, 0x17d93000};
-constexpr unsigned kDomainCpus[3] = {3, 4, 1};
+#ifdef __APPLE__
+#define CF_RO_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define CF_RO_CONST
+#endif
+static const uint64_t kDomainBase[3] CF_RO_CONST = {0x17d91000, 0x17d92000, 0x17d93000};
+static const unsigned kDomainCpus[3] CF_RO_CONST = {3, 4, 1};
 constexpr uint64_t kL3Base = 0x17d90000;
 constexpr uint64_t kWindowSize = 0x1000;
 constexpr uint64_t kRscBase = 0x17a20000ULL, kRscSize = 0x10000ULL;
@@ -103,7 +108,7 @@ constexpr uint32_t kRegL3Vote = 0x90;
 constexpr unsigned kLutEntries = 40;
 constexpr uint32_t kXoKHz = 19200;        // bi_tcxo_div2
 constexpr uint32_t kGpllHalfKHz = 300000; // GPLL0 600 MHz / CLK_HW_DIV 2
-constexpr unsigned kDomainFirstCpu[3] = {0, 3, 7};
+static const unsigned kDomainFirstCpu[3] CF_RO_CONST = {0, 3, 7};
 
 struct Window {
     IOMemoryMap *map;
@@ -224,28 +229,35 @@ uint32_t readThermalLevel() {
 }
 
 void refreshRow() {
+    static const char kFmtHead[] CF_RO_CONST = "CPUFREQ";
+    static const char kFmtNomap[] CF_RO_CONST = " d%u:nomap";
+    static const char kFmtVoted[] CF_RO_CONST = " d%u:e%u c%u v%d@%u pre%u";
+    static const char kFmtPerf[] CF_RO_CONST = " d%u:e%u c%u p%u";
+    static const char kFmtL3Nomap[] CF_RO_CONST = " L3:nomap";
+    static const char kFmtL3Voted[] CF_RO_CONST = " L3:e%u v%d@%u";
+    static const char kFmtL3Idle[] CF_RO_CONST = " L3:e%u";
     char *out = native_cpufreq_row;
     const size_t cap = sizeof(native_cpufreq_row);
-    unsigned n = (unsigned)snprintf(out, cap, "CPUFREQ");
+    unsigned n = (unsigned)snprintf(out, cap, kFmtHead);
     for (unsigned d = 0; d < 3 && n < cap; ++d) {
         Window &w = gDomain[d];
-        if (!w.va) {n += (unsigned)snprintf(out + n, cap - n, " d%u:nomap", d); continue;}
+        if (!w.va) {n += (unsigned)snprintf(out + n, cap - n, kFmtNomap, d); continue;}
         uint32_t enable = rd32(w.va, kRegEnable) & 1, state = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz / 1000;
         if (w.voted >= 0)
-            n += (unsigned)snprintf(out + n, cap - n, " d%u:e%u c%u v%d@%u pre%u", d, enable, state, w.voted, w.votedKHz / 1000,
+            n += (unsigned)snprintf(out + n, cap - n, kFmtVoted, d, enable, state, w.voted, w.votedKHz / 1000,
                                     w.preKHz / 1000);
         else
-            n += (unsigned)snprintf(out + n, cap - n, " d%u:e%u c%u p%u", d, enable, state, rd32(w.va, kRegPerfState));
+            n += (unsigned)snprintf(out + n, cap - n, kFmtPerf, d, enable, state, rd32(w.va, kRegPerfState));
     }
     if (n < cap) {
-        if (!gL3.va) snprintf(out + n, cap - n, " L3:nomap");
-        else if (gL3.voted >= 0) snprintf(out + n, cap - n, " L3:e%u v%d@%u", rd32(gL3.va, kRegEnable) & 1, gL3.voted, gL3.votedKHz / 1000);
-        else snprintf(out + n, cap - n, " L3:e%u", rd32(gL3.va, kRegEnable) & 1);
+        if (!gL3.va) snprintf(out + n, cap - n, kFmtL3Nomap);
+        else if (gL3.voted >= 0) snprintf(out + n, cap - n, kFmtL3Voted, rd32(gL3.va, kRegEnable) & 1, gL3.voted, gL3.votedKHz / 1000);
+        else snprintf(out + n, cap - n, kFmtL3Idle, rd32(gL3.va, kRegEnable) & 1);
     }
 }
 
 // Mode 4: the governor (see the header).
-constexpr int kCpuDomain[] = {0, 0, 0, 1, 1, 1, 1, 2};
+static const int kCpuDomain[] CF_RO_CONST = {0, 0, 0, 1, 1, 1, 1, 2};
 constexpr unsigned kCpus = sizeof kCpuDomain / sizeof kCpuDomain[0];
 struct Levels {
     unsigned count;
@@ -546,7 +558,7 @@ bool applyMemBcmTier(uint32_t tier) {
     // SM8550 4-channel LPDDR5X-8400 aggregate peak (~67.2 GB/s); with real cmd-db unit=4,200,000 B/s,
     // 68,800,000 kB/s maps to 0x3fff (16383, max DDR/LLCC OPP) and 34,400,000 kB/s to ~8191 (mid).
     // ACV is SM8550 fixed perfmode BCM (BIT(3) = 8 per pinned a6xx_catalog.c / ShengGmuVotesSource.h).
-    static constexpr uint64_t kTierKBps[3] = {0ull, 34400000ull, 68800000ull};
+    static const uint64_t kTierKBps[3] CF_RO_CONST = {0ull, 34400000ull, 68800000ull};
     static constexpr uint32_t kSm8550AcvPerfmode = 1u << 3;
     const uint64_t kBps = tier < 3 ? kTierKBps[tier] : kTierKBps[2];
     uint32_t addrs[3] = {}, vals[3] = {};
@@ -1057,28 +1069,35 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
     uint64_t nowNs = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
     const uint64_t ageNs = s.sequence && nowNs >= s.sampleNs ? nowNs - s.sampleNs : 0;
-    size_t n = (size_t)snprintf(out, capacity,
-        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u power_mode=%u panel_off=%u thermal_level=%u\n",
+    static const char kFmtVer[] CF_RO_CONST =
+        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u power_mode=%u panel_off=%u thermal_level=%u\n";
+    static const char kFmtDom[] CF_RO_CONST =
+        "d%u cpus=%s cores=%s mapped=%u enabled=%u ready=%u state_khz=%u vote_khz=%u vote_valid=%u busy_pm=%u lut_min_khz=%u lut_max_khz=%u min_khz=%u max_khz=%u boost_khz=%u boost_active=%u\n";
+    static const char kFmtL3[] CF_RO_CONST =
+        "l3 mapped=%u enabled=%u vote_khz=%u vote_valid=%u lut_min_khz=%u lut_max_khz=%u\n";
+    static const char kFmtMem[] CF_RO_CONST =
+        "mem_bcm enabled=%u ready=%u tier=%u mc0_vote=%u sh0_vote=%u acv_vote=%u mc0_unit=%u sh0_unit=%u sends=%u\n";
+    static const char kFmtBusy[] CF_RO_CONST =
+        "cpu_busy_pm=%u,%u,%u,%u,%u,%u,%u,%u\n";
+    static const char kCpus0[] CF_RO_CONST = "0-2", kCpus1[] CF_RO_CONST = "3-6", kCpus2[] CF_RO_CONST = "7";
+    static const char kCore0[] CF_RO_CONST = "A510/E", kCore1[] CF_RO_CONST = "A715+A710/M", kCore2[] CF_RO_CONST = "X3/P";
+    size_t n = (size_t)snprintf(out, capacity, kFmtVer,
         s.sequence != 0, (unsigned long long)s.sequence, (unsigned long long)s.sampleNs,
         (unsigned long long)ageNs, (unsigned long long)s.intervalNs, s.mode, s.busyValid, s.flags & 1, (s.flags >> 1) & 1, gBoostEnabled ? 1u : 0u,
         s.powerMode, s.panelOff, s.thermalLevel);
-    const char *const cpus[] = {"0-2", "3-6", "7"}, *const cores[] = {"A510/E", "A715+A710/M", "X3/P"};
+    const char *const cpus[] = {kCpus0, kCpus1, kCpus2}, *const cores[] = {kCore0, kCore1, kCore2};
     for (unsigned d = 0; d < 3 && n < capacity; ++d) {
         const DomainSnapshot &v = s.domain[d];
-        n += (size_t)snprintf(out + n, capacity - n,
-            "d%u cpus=%s cores=%s mapped=%u enabled=%u ready=%u state_khz=%u vote_khz=%u vote_valid=%u busy_pm=%u lut_min_khz=%u lut_max_khz=%u min_khz=%u max_khz=%u boost_khz=%u boost_active=%u\n",
+        n += (size_t)snprintf(out + n, capacity - n, kFmtDom,
             d, cpus[d], cores[d], v.mapped, v.enabled, v.ready, v.stateKHz, v.voteKHz, v.voteValid, v.busyPm,
             v.lutMinKHz, v.lutMaxKHz, v.minKHz, v.maxKHz, v.boostKHz, v.boostActive);
     }
-    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n,
-        "l3 mapped=%u enabled=%u vote_khz=%u vote_valid=%u lut_min_khz=%u lut_max_khz=%u\n",
+    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n, kFmtL3,
         s.l3.mapped, s.l3.enabled, s.l3.voteKHz, s.l3.voteValid, s.l3.lutMinKHz, s.l3.lutMaxKHz);
-    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n,
-        "mem_bcm enabled=%u ready=%u tier=%u mc0_vote=%u sh0_vote=%u acv_vote=%u mc0_unit=%u sh0_unit=%u sends=%u\n",
+    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n, kFmtMem,
         s.memBcm.enabled, s.memBcm.ready, s.memBcm.tier, s.memBcm.mc0Vote, s.memBcm.sh0Vote, s.memBcm.acvVote,
         s.memBcm.mc0Unit, s.memBcm.sh0Unit, s.memBcm.sends);
-    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n,
-        "cpu_busy_pm=%u,%u,%u,%u,%u,%u,%u,%u\n",
+    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n, kFmtBusy,
         s.cpuBusyPm[0], s.cpuBusyPm[1], s.cpuBusyPm[2], s.cpuBusyPm[3],
         s.cpuBusyPm[4], s.cpuBusyPm[5], s.cpuBusyPm[6], s.cpuBusyPm[7]);
     return n < capacity ? n + 1 : capacity; // Include the NUL for CTLTYPE_STRING and size-only sysctl queries.

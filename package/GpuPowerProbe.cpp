@@ -158,14 +158,19 @@ volatile uint32_t native_gpu_power_stage;
 }
 
 namespace {
+#ifdef __APPLE__
+#define GP_RO_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define GP_RO_CONST
+#endif
 unsigned mode() {
     static unsigned cached = ~0u;
     if (cached == ~0u) {unsigned m = 0; PE_parse_boot_argn("gpu-power", &m, sizeof m); cached = m > 9 ? 9 : m;}
     return cached;
 }
 void delayUs(void *, unsigned us) {IODelay(us);}
-constexpr uint64_t kPhys[5] = {GPB_GCC_GPU_PAGE, GPB_GCC_VOTE_PAGE, GPB_GPUCC_BASE, GPB_SMMU_BASE, GPB_GPU_BASE};
-constexpr uint64_t kLen[5] = {0x1000, 0x1000, GPB_GPUCC_SIZE, GPB_SMMU_GR0_SIZE, GPB_GPU_WINDOW};
+static const uint64_t kPhys[5] GP_RO_CONST = {GPB_GCC_GPU_PAGE, GPB_GCC_VOTE_PAGE, GPB_GPUCC_BASE, GPB_SMMU_BASE, GPB_GPU_BASE};
+static const uint64_t kLen[5] GP_RO_CONST = {0x1000, 0x1000, GPB_GPUCC_SIZE, GPB_SMMU_GR0_SIZE, GPB_GPU_WINDOW};
 OSSharedPtr<IOMemoryMap> gMaps[5];
 uintptr_t gVa[5];
 
@@ -210,15 +215,19 @@ void setRow(unsigned slot, const char *text) {
     boot_progress_ext[slot][47] = 0;
 }
 void publish(const gpb_result &r) {
+    static const char kF4[] GP_RO_CONST = "GPU m%u gcc=%s cc=%s sm=%s gp=%s io=%d pw%u%u";
+    static const char kF5[] GP_RO_CONST = "ahb=%08x>%08x mem=%08x dvm=%08x";
+    static const char kF6[] GP_RO_CONST = "cx=%08x>%08x gx=%08x sv=%08x";
+    static const char kF7[] GP_RO_CONST = "SM %08x %08x %08x v%u R%08x";
     char row[64];
-    snprintf(row, sizeof row, "GPU m%u gcc=%s cc=%s sm=%s gp=%s io=%d pw%u%u", r.mode, gpb_state_text(r.gcc), gpb_state_text(r.cc),
+    snprintf(row, sizeof row, kF4, r.mode, gpb_state_text(r.gcc), gpb_state_text(r.cc),
              gpb_state_text(r.smmu), gpb_state_text(r.gpu), r.io_error, r.powered_cx, r.powered_clocks);
     setRow(4, row);
-    snprintf(row, sizeof row, "ahb=%08x>%08x mem=%08x dvm=%08x", r.cfg_ahb, r.cfg_ahb_after, r.memnoc, r.dvm);
+    snprintf(row, sizeof row, kF5, r.cfg_ahb, r.cfg_ahb_after, r.memnoc, r.dvm);
     setRow(5, row);
-    snprintf(row, sizeof row, "cx=%08x>%08x gx=%08x sv=%08x", r.cx_before, r.cx_gdscr, r.gx_gdscr, r.cc_smmu);
+    snprintf(row, sizeof row, kF6, r.cx_before, r.cx_gdscr, r.gx_gdscr, r.cc_smmu);
     setRow(6, row);
-    snprintf(row, sizeof row, "SM %08x %08x %08x v%u R%08x", r.scr0, r.id0, r.id1, r.smr_valid, r.rbbm_status);
+    snprintf(row, sizeof row, kF7, r.scr0, r.id0, r.id1, r.smr_valid, r.rbbm_status);
     setRow(7, row);
 }
 constexpr unsigned kGmuBank = 1, kGmuAsid = 1, kGmuSlot = 2, kGmuSid = 5;
@@ -250,7 +259,11 @@ void gmuContext(const gpb_result &r) {
         kSmmuWindow, kGmuBank, kGmuAsid, kGmuSlot, kGmuSid, gmuProgress, &g);
     // B s<step> st<IOReturn> k<kit program status>/<kit attach status> i<ID2> p<phase>w<writes>r<readback>e<enabled>
     //   r<route phase>w<writes>v<verified>; spans are always 5 on success and left out for room
-    snprintf(row, sizeof row, "B s%u st%x k%u/%u i%x p%uw%ur%ue%u r%uw%uv%u", g.step, static_cast<unsigned>(status),
+    static const char kFmtB[] GP_RO_CONST = "B s%u st%x k%u/%u i%x p%uw%ur%ue%u r%uw%uv%u";
+    static const char kFmtM[] GP_RO_CONST = "M%03x a2%x m%x/%x T1%llx";
+    static const char kFmtCb[] GP_RO_CONST = "cb%08x tc%08x t2%08x s%x";
+    static const char kFmtT[] GP_RO_CONST = "T%016llx S%08x C%08x R%08x";
+    snprintf(row, sizeof row, kFmtB, g.step, static_cast<unsigned>(status),
              g.program_status, g.route_status, g.id2, g.program_phase, g.program_writes, g.program_readback_valid,
              g.program_enabled, g.route_phase, g.route_writes, g.routes_verified);
     setRow(5, row);
@@ -258,13 +271,13 @@ void gmuContext(const gpb_result &r) {
         // Program refused after its readback (int-007: kit status 7 with TTBR0 stored): show which context fields
         // differ (mask, NativeAdrenoGmuContextReport) and the read-back values; TTBR0 is in GPU4 of int-007.
         const ArmSmmu4KContextImage &v = g.image;
-        snprintf(row, sizeof row, "M%03x a2%x m%x/%x T1%llx", g.mismatch, v.cba2r, v.mair0, v.mair1,
+        snprintf(row, sizeof row, kFmtM, g.mismatch, v.cba2r, v.mair0, v.mair1,
                  static_cast<unsigned long long>(v.ttbr1));
         setRow(6, row);
-        snprintf(row, sizeof row, "cb%08x tc%08x t2%08x s%x", v.cbar, v.tcr, v.tcr2, v.sctlr);
+        snprintf(row, sizeof row, kFmtCb, v.cbar, v.tcr, v.tcr2, v.sctlr);
         setRow(7, row);
     } else {
-        snprintf(row, sizeof row, "T%016llx S%08x C%08x R%08x", static_cast<unsigned long long>(g.ttbr0), g.sctlr,
+        snprintf(row, sizeof row, kFmtT, static_cast<unsigned long long>(g.ttbr0), g.sctlr,
                  g.s2cr, g.smr);
         setRow(7, row);
     }
@@ -301,8 +314,8 @@ volatile uint32_t *mapWords(uint64_t phys, uint64_t len, OSSharedPtr<IOMemoryMap
 }
 // Mode 7. Windows in ShengGmu order (core, rscc, pdc, gpu, cx_misc): the pinned DT gmu reg-names gmu/rscc/gmu_pdc, gpu
 // reg 0x3d00000 size 0x40000 and its cx_mem 0x3d9e000; ShengGmuBindMmio refuses any other address or size.
-constexpr uint64_t kColdPhys[5] = {0x03d6a000, 0x03d50000, 0x0b280000, 0x03d00000, 0x03d9e000};
-constexpr uint64_t kColdLen[5] = {0x35000, 0x10000, 0x10000, 0x40000, 0x1000};
+static const uint64_t kColdPhys[5] GP_RO_CONST = {0x03d6a000, 0x03d50000, 0x0b280000, 0x03d00000, 0x03d9e000};
+static const uint64_t kColdLen[5] GP_RO_CONST = {0x35000, 0x10000, 0x10000, 0x40000, 0x1000};
 constexpr uint32_t kAoIrqClr = 0x23b04 * 4 - 0x6a000, kAoIrqMask = 0x23b06 * 4 - 0x6a000;   // a6xx_gmu.xml
 constexpr uint32_t kAoFatal = (1u << 0) | (1u << 3) | (1u << 5);   // A6XX_GMU_IRQ_MASK: WDOG_BITE, FENCE_ERR, AHB_BUS_ERROR
 OSSharedPtr<IOMemoryMap> gColdMaps[5], gPayloadMaps[5];
@@ -558,9 +571,10 @@ uint32_t gpuFsr() {
 }
 void cpRow(const char *what) {
     // C<stage><what> R<RBBM_STATUS> I<INT_0_STATUS> F<CP_HW_FAULT> r<RPTR>/<WPTR> m<shadow rptr>/<fence> s<CB0 FSR>
+    static const char kFmtCp[] GP_RO_CONST = "C%u%s R%x I%x F%x r%x/%x m%x/%x s%x";
     char row[64];
     const volatile uint32_t *mem = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
-    snprintf(row, sizeof row, "C%u%s R%x I%x F%x r%x/%x m%x/%x s%x", native_gpu_cp[0], what, gpuRd(A740_RBBM_STATUS),
+    snprintf(row, sizeof row, kFmtCp, native_gpu_cp[0], what, gpuRd(A740_RBBM_STATUS),
              gpuRd(A740_RBBM_INT_0_STATUS), gpuRd(A740_CP_HW_FAULT), gpuRd(A740_CP_RB_RPTR), gpuRd(A740_CP_RB_WPTR),
              mem ? mem[0] : 0, mem ? mem[1] : 0, gpuFsr());
     setRow(7, row);
@@ -620,10 +634,11 @@ unsigned zapLimit() {
 }
 void zapRow() {
     // Z<stage>/<limit> i<init a0>.<ms>.<resumes> m<mem_setup ...> a<auth ...> s<secure fence> f<free pages delta>
+    static const char kFmtZap[] GP_RO_CONST = "Z%d/%u i%d.%u.%u m%d.%u.%u a%d.%u.%u s%d f%d";
     char row[64];
     const int32_t *z = native_gpu_zap;
     const uint32_t *c = native_gpu_zap_cost;
-    snprintf(row, sizeof row, "Z%d/%u i%d.%u.%u m%d.%u.%u a%d.%u.%u s%d f%d", z[0], zapLimit(), z[1], c[0] & 0xffff,
+    snprintf(row, sizeof row, kFmtZap, z[0], zapLimit(), z[1], c[0] & 0xffff,
              c[0] >> 16, z[3], c[1] & 0xffff, c[1] >> 16, z[5], c[2] & 0xffff, c[2] >> 16, z[7],
              int32_t(native_gpu_zap_free[1] - native_gpu_zap_free[0]));
     setRow(2, row);
@@ -1030,7 +1045,8 @@ void ucStress() {
         NativeAdrenoAbiBoFree f{h};
         ucCall(NativeAdrenoMethodBoFree, &f, nullptr);
     }
-    snprintf(row, sizeof row, "K a%u f%u L%x s%u v%d J%u y%u m%d r%x t%u", mapped, freed, unsigned(bigStatus) & 0xfff, spans,
+    static const char kFmtK[] GP_RO_CONST = "K a%u f%u L%x s%u v%d J%u y%u m%d r%x t%u";
+    snprintf(row, sizeof row, kFmtK, mapped, freed, unsigned(bigStatus) & 0xfff, spans,
              bigWords, submitted, busy, burstMatch, unsigned(retiredWait) & 0xfff, mapMs);
     setRow(7, row);
 }
@@ -1078,7 +1094,8 @@ void userClientTest() {
     u[8] = uint32_t(closed);
     u[9] = uint32_t(submit->stats().completed);
     // U ok<steps ok>/<steps> e<first error>@<step> v<round1>/<round2 dwords of 4> q<GPU irqs> c<close> s<CB0 FSR> G<GFSR>
-    snprintf(row, sizeof row, "U ok%d/%d e%x@%d v%d/%d q%u c%x s%x G%x", ok, n, unsigned(err), errAt, v1, v2, u[6],
+    static const char kFmtU[] GP_RO_CONST = "U ok%d/%d e%x@%d v%d/%d q%u c%x s%x G%x";
+    snprintf(row, sizeof row, kFmtU, ok, n, unsigned(err), errAt, v1, v2, u[6],
              unsigned(closed), gpuFsr(), u[7]);
     setRow(6, row);
 }
@@ -1348,7 +1365,8 @@ void coherenceProbe(NativeAdrenoVm *vm) {
     unsigned walk = 1;
     PE_parse_boot_argn("gpu-walk", &walk, sizeof walk);
     native_adreno_walk_coherent[0] = pass && walk && walkProbe(vm) ? 1 : 0;
-    snprintf(native_gpu_coherence_row, sizeof native_gpu_coherence_row, "H d%u/64 a%u r%u/%u w%u/%u s%x k%u -> %s", k[1], gCoherenceAttempts,
+    static const char kFmtH[] GP_RO_CONST = "H d%u/64 a%u r%u/%u w%u/%u s%x k%u -> %s";
+    snprintf(native_gpu_coherence_row, sizeof native_gpu_coherence_row, kFmtH, k[1], gCoherenceAttempts,
              k[2], k[3], k[4], k[5], k[6], k[0], pass ? "on" : "off");
 }
 // qcom_scm_set_gpu_smmu_aperture(0): the secure world opens the CP's aperture to the GPU's context bank 0, so CP_SMMU_TABLE_UPDATE in
@@ -1408,9 +1426,11 @@ void publishAndWrapperTest(bool rounds) {
     uint32_t closed = 0;
     const uint32_t opened = native_adreno_publish_stats(&closed);
     // P s<publish IOReturn> w<steps ok>/<steps> e<first error>@<step> v<r1>/<r2 dwords of 4> m<clientMemoryForType> o<opened>/<closed>
-    snprintf(row, sizeof row, "P s%x w%d/%d e%x@%d v%d/%d m%x o%u/%u s%x", unsigned(published), ok, n, unsigned(err), errAt, v1, v2,
+    static const char kFmtP[] GP_RO_CONST = "P s%x w%d/%d e%x@%d v%d/%d m%x o%u/%u s%x";
+    static const char kPubSkip[] GP_RO_CONST = "P published (rounds skipped)";
+    snprintf(row, sizeof row, kFmtP, unsigned(published), ok, n, unsigned(err), errAt, v1, v2,
              memStatus, opened, closed, gpuFsr());
-    setRow(5, rounds ? row : "P published (rounds skipped)");
+    setRow(5, rounds ? row : kPubSkip);
 }
 // gpu-metal=1 publishes the Adreno accelerator for the original Metal discovery (the plugin bundle itself arrives through the
 // boot-time addon mount, gpu-addon=1, and the trust cache). gpu-selftest=1 runs the kernel-driven user-client tests that
@@ -1489,7 +1509,8 @@ void metalRows() {
     proc_iterate(1 /* PROC_ALLPROCLIST */, scanProcess, nullptr, nullptr, nullptr);
     // Row 6: both overlay mounts (stage.status; 5 = mounted and our own file visible), IOGPUFamily load, publication stage, plugin opens
     // granted/refused/closed, MetalPluginName reads, and the daemon process: d<ever seen><alive now>:<pid> of <process count>.
-    snprintf(row, sizeof row, "M a%d.%x/%d.%x k%x s%u/%x r%u o%u/%u/%u n%u d%u%u:%u/%u", native_gpu_addon_stage,
+    static const char kFmtMRow[] GP_RO_CONST = "M a%d.%x/%d.%x k%x s%u/%x r%u o%u/%u/%u n%u d%u%u:%u/%u";
+    snprintf(row, sizeof row, kFmtMRow, native_gpu_addon_stage,
              unsigned(native_gpu_addon_status), native_gpu_addon2_stage, unsigned(native_gpu_addon2_status), unsigned(gMetalKext),
              gMetalStage, unsigned(gMetalStatus), gMetalRegistered, d.opens, d.busy, d.closes, d.name_reads, gDaemonSeen, gDaemonAlive,
              gDaemonPid, gProcTotal);
@@ -1518,7 +1539,8 @@ void metalRows() {
         }
         // ... a<attach> x<selectors that reached the driver> c<calls done> f<method running now + 1, 0 = none> l<last method>/<its status>
         // ... c<calls done> f<method running now + 1> l<last method>/<status> g<stage reached in the free/unmap path: 1-4 freeBo, 10-14 VM unmap, 30-34 release>
-        snprintf(row, sizeof row, "S%s x%u c%u f%u l%u/%x g%u u%u", list, d.ext_entries, d.calls, d.inflight, d.last_selector,
+        static const char kFmtSRow[] GP_RO_CONST = "S%s x%u c%u f%u l%u/%x g%u u%u";
+        snprintf(row, sizeof row, kFmtSRow, list, d.ext_entries, d.calls, d.inflight, d.last_selector,
                  d.last_status & 0xfff, native_adreno_trace_stage, d.forced_unmaps);
         setRow(5, row);
     }
@@ -1612,9 +1634,10 @@ void selfProbe() {
     }
 }
 void gicRow() {
+    static const char kFmtL[] GP_RO_CONST = "L e%u/%u p%u/%u/%u %.6s b%u/%u B%u %.6s";
     char row[64];
     // L e<execute authorizations>/<any access of adrenoprobed> p<our plist>/<bluetoothd plist>/<fdr plist reads> b<plugin binary>/<original AGXMetalA10> B<bundle dir> <last plugin toucher>
-    snprintf(row, sizeof row, "L e%u/%u p%u/%u/%u %.6s b%u/%u B%u %.6s", gVnE, gVnAny, gVnPlist[0], gVnPlist[1], gVnPlist[2], gVnPlistProc,
+    snprintf(row, sizeof row, kFmtL, gVnE, gVnAny, gVnPlist[0], gVnPlist[1], gVnPlist[2], gVnPlistProc,
              gVnPlugin, gVnOriginal, gVnBundle, gVnPluginProc);
     setRow(3, row);
 }
@@ -1630,11 +1653,13 @@ void ipiSelfTest() {
     char row[64];
     gIpiRuns = gIpiRuns + 1;
     // Row 2: IPI r<received> m<cores that answered> #<round> X<execs> a<adrenoprobed execs> s<tried> p<pending G1>/<pending G0>
-    snprintf(row, sizeof row, "IPI k%llu r%llu m%x #%u X%u a%u", (unsigned long long)armcpu_ipi_sent, (unsigned long long)armcpu_ipi_interrupts, mask,
+    static const char kFmtIpi1[] GP_RO_CONST = "IPI k%llu r%llu m%x #%u X%u a%u";
+    static const char kFmtIpi2[] GP_RO_CONST = "IPI k%llu r%llu m%x #%u X%u a%u p%x/%x";
+    snprintf(row, sizeof row, kFmtIpi1, (unsigned long long)armcpu_ipi_sent, (unsigned long long)armcpu_ipi_interrupts, mask,
              gIpiRuns, gExecTotal, gExecDaemon);
     setRow(2, row);
     selfProbe();
-    snprintf(row, sizeof row, "IPI k%llu r%llu m%x #%u X%u a%u p%x/%x", (unsigned long long)armcpu_ipi_sent, (unsigned long long)armcpu_ipi_interrupts,
+    snprintf(row, sizeof row, kFmtIpi2, (unsigned long long)armcpu_ipi_sent, (unsigned long long)armcpu_ipi_interrupts,
              mask, gIpiRuns, gExecTotal, gExecDaemon, gSelfPend1, gSelfPend0);
     setRow(2, row);
     gicRow();
@@ -2233,14 +2258,17 @@ void heartbeat() {
             // The ring is not drained: where each CP thread is (a6xx.xml A7XX: BV RB_RPTR 0xa66, IB1/IB2 base and remaining dwords
             // 0x928/0x92a and 0x92b/0x92d, BV IB1 0xa6d/0xa70), so a photograph tells which IB and how far into it the CP stopped.
             // Rows are 47 characters, so IB bases show their low 24 bits.
-            snprintf(row, sizeof row, "H%u R%x r%x/%x b%x i%x/%x j%x v%x/%x", t, gpuRd(A740_RBBM_STATUS), gpuRd(A740_CP_RB_RPTR),
+            static const char kFmtHbStall[] GP_RO_CONST = "H%u R%x r%x/%x b%x i%x/%x j%x v%x/%x";
+            static const char kFmtHbStat[] GP_RO_CONST = "S%x/%x/%x I%x P%x/%x f%x a%x/%x c%x";
+            static const char kFmtHbSqe[] GP_RO_CONST = "Q br %x %08x bv %x %08x";
+            snprintf(row, sizeof row, kFmtHbStall, t, gpuRd(A740_RBBM_STATUS), gpuRd(A740_CP_RB_RPTR),
                      gpuRd(A740_CP_RB_WPTR), gpuRd(0x0a66), gpuRd(0x0928) & 0xffffff, gpuRd(0x092a), gpuRd(0x092d),
                      gpuRd(0x0a6d) & 0xffffff, gpuRd(0x0a70));
             // Row 3 (the load trace, finished by now): RBBM_STATUS1..3 (0x211..0x213; STATUS3 bit 24 SMMU stalled on fault),
             // CP_INTERRUPT_STATUS 0x823, CP_PROTECT_STATUS for BR/BV (0x824 / 0xa61) and the GPU context bank FSR (a terminated
             // translation fault does not stall the SMMU, so STATUS3 alone cannot rule one out).
             char stall[64];
-            snprintf(stall, sizeof stall, "S%x/%x/%x I%x P%x/%x f%x a%x/%x c%x", gpuRd(0x0211), gpuRd(0x0212),
+            snprintf(stall, sizeof stall, kFmtHbStat, gpuRd(0x0211), gpuRd(0x0212),
                      gpuRd(0x0213), gpuRd(0x0823), gpuRd(0x0824), gpuRd(0x0a61), gpuFsr(), gActlr, gActlrSet, gSacr);
             setRow(3, stall);
             // Row 2: each thread's SQE PC and the header of the packet it is on. a6xx_cp_hw_err_irq() reads CP_SQE_STAT_DATA after
@@ -2248,7 +2276,7 @@ void heartbeat() {
             uint32_t sqe[4];
             gpuWr(0x0908, 0); sqe[0] = gpuRd(0x0909); sqe[1] = gpuRd(0x0909);
             gpuWr(0x0a87, 0); sqe[2] = gpuRd(0x0a88); sqe[3] = gpuRd(0x0a88);
-            snprintf(stall, sizeof stall, "Q br %x %08x bv %x %08x", sqe[0], sqe[1], sqe[2], sqe[3]);
+            snprintf(stall, sizeof stall, kFmtHbSqe, sqe[0], sqe[1], sqe[2], sqe[3]);
             setRow(2, stall);
             // int-070..099 showed the last submission's coherence sample here once per hang; int-100: the banner's GPUC/GPUW rows carry the write-combine audit, so row 2 keeps the SQE row: PC 0x222/0x1c3 with a zero
             // header is the stale-IB trap of int-065..069, anything else a wait inside the IB.
@@ -2258,7 +2286,8 @@ void heartbeat() {
                 char sample[64];
                 // C<samples> m<samples with differing values> and the first such sample (else the newest).
                 const unsigned at = native_adreno_coherence[4] ? 5 : 1;
-                snprintf(sample, sizeof sample, "C%u m%u c%x u%x v%x", native_adreno_coherence[0], native_adreno_coherence[4],
+                static const char kFmtHbCoh[] GP_RO_CONST = "C%u m%u c%x u%x v%x";
+                snprintf(sample, sizeof sample, kFmtHbCoh, native_adreno_coherence[0], native_adreno_coherence[4],
                          native_adreno_coherence[at], native_adreno_coherence[at + 1], native_adreno_coherence[at + 2]);
                 setRow(2, sample);
             }
@@ -2266,12 +2295,14 @@ void heartbeat() {
             // s<CB0 FSR> G<global GFSR at +0x48>: does the GPU fault through its context after the secure-mode exit?
             const uint32_t gfsr = gSmmuMap ? *reinterpret_cast<volatile uint32_t *>(gSmmuMap->getVirtualAddress() + 0x48) : 0xdead;
             // q<GPU interrupts handled> u<unhandled SPIs>
-            snprintf(row, sizeof row, "H%u R%x I%x F%x r%x/%x f%x g%x s%x G%x q%u u%llu", t, gpuRd(A740_RBBM_STATUS),
+            static const char kFmtHbLive[] GP_RO_CONST = "H%u R%x I%x F%x r%x/%x f%x g%x s%x G%x q%u u%llu";
+            snprintf(row, sizeof row, kFmtHbLive, t, gpuRd(A740_RBBM_STATUS),
                      gpuRd(A740_RBBM_INT_0_STATUS), gpuRd(A740_CP_HW_FAULT), gpuRd(A740_CP_RB_RPTR), gpuRd(A740_CP_RB_WPTR),
                      mem ? mem[1] : 0, info, gpuFsr(), gfsr, gIrqCount,
                      (unsigned long long)(&armcpu_spi_unhandled ? armcpu_spi_unhandled : 0));
         } else {
-            snprintf(row, sizeof row, "H%u gx-off g%x", t, info);
+            static const char kFmtHbOff[] GP_RO_CONST = "H%u gx-off g%x";
+            snprintf(row, sizeof row, kFmtHbOff, t, info);
         }
         setRow(4, row);
         metalRows();
@@ -2334,9 +2365,11 @@ void gpuOn() {
         g[7] = rd(ShengGmuGpu, kGbifHalt);
     }
     // X v<vote status>/<fw error> o<ack polls, 101 = none> x<gx before>><after> c<GX GDSCR> R<RBBM_STATUS> H<GBIF_HALT>
-    if (gx) snprintf(row, sizeof row, "X v%u/%x o%u x%x>%x c%08x R%08x H%x P%u/%u", g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7],
+    static const char kFmtGxOn[] GP_RO_CONST = "X v%u/%x o%u x%x>%x c%08x R%08x H%x P%u/%u";
+    static const char kFmtGxOff[] GP_RO_CONST = "X v%u/%x o%u x%x>%x c%08x gx-off P%u/%u";
+    if (gx) snprintf(row, sizeof row, kFmtGxOn, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7],
                       native_gpu_perf_vote[0], native_gpu_perf_vote[1]);
-    else snprintf(row, sizeof row, "X v%u/%x o%u x%x>%x c%08x gx-off P%u/%u", g[0], g[1], g[2], g[3], g[4], g[5],
+    else snprintf(row, sizeof row, kFmtGxOff, g[0], g[1], g[2], g[3], g[4], g[5],
                    native_gpu_perf_vote[0], native_gpu_perf_vote[1]);
     setRow(5, row);
     native_gpu_power_stage = gx ? 0x87 : 0x8f;
@@ -2390,7 +2423,7 @@ void gmuColdStart(const gpb_result &r) {
     d.io.barrier(d.io.cookie);
     uint32_t before[4], after[4];
     readGmuState(before);
-    const ShengGmuStartupLimits limits = {1000, 100, 50000, 2000000};
+    static const ShengGmuStartupLimits limits GP_RO_CONST = {1000, 100, 50000, 2000000};
     setRow(7, "S running");
     native_gpu_power_stage = 0x72;
     const ShengGmuStatus status = ShengGmuColdStart(&d, &gColdConfig, &gStartup, &limits, &gColdResult);
@@ -2399,20 +2432,23 @@ void gmuColdStart(const gpb_result &r) {
     const ShengGmuResult &l = gColdResult.load;
     const AdrenoHfiStartupResult &p = gColdResult.protocol;
     // GPU1: state before > after (SYSRESET/TCM_RET/RSC busy/HFI status); running firmware reads 0/1/0/1
-    snprintf(row, sizeof row, "GPU m7 G%x/%x/%x/%x>G%x/%x/%x/%x", before[0], before[1], before[2], before[3], after[0],
+    static const char kFmtM7[] GP_RO_CONST = "GPU m7 G%x/%x/%x/%x>G%x/%x/%x/%x";
+    static const char kFmtProt[] GP_RO_CONST = "P%u g%u k%x e%x t%u n%u %llums s%u h%x r%x";
+    static const char kFmtLoad[] GP_RO_CONST = "S%u ph%u h%u f%x H%x r%u%u a%x c%x v%u";
+    snprintf(row, sizeof row, kFmtM7, before[0], before[1], before[2], before[3], after[0],
              after[1], after[2], after[3]);
     setRow(4, row);
     // GPU3: P<protocol status> g<stage> k<acknowledged stage mask> e<firmware error> t<transport> n<published commands>
     //   <elapsed ms> s<skipped response packets> h<first skipped header> r<its return header> (int-013: P8 t6 on the
     //   first reply, which the old exact-header match rejected)
     const AdrenoHfi &q = gColdDevice.hfi;
-    snprintf(row, sizeof row, "P%u g%u k%x e%x t%u n%u %llums s%u h%x r%x", gColdResult.protocol_status, p.stage,
+    snprintf(row, sizeof row, kFmtProt, gColdResult.protocol_status, p.stage,
              p.acknowledged_stages, p.firmware_error, p.transport_status, p.published_commands,
              static_cast<unsigned long long>(p.elapsed_us / 1000), q.skipped, q.skipped_header, q.skipped_ret);
     setRow(6, row);
     // GPU4: S<ShengGmuStatus> ph<load phase> h<hash ok> f<FW_INIT_RESULT> H<HFI status> r<FW ready>/<HFI ready>
     //   a<AO fault status> c<GMU2HOST info> v<reset verified>
-    snprintf(row, sizeof row, "S%u ph%u h%u f%x H%x r%u%u a%x c%x v%u", status, l.phase, l.complete_hash_verified,
+    snprintf(row, sizeof row, kFmtLoad, status, l.phase, l.complete_hash_verified,
              l.firmware_init_result, l.hfi_status, l.firmware_ready_observed, l.hfi_ready_observed, l.ao_fault_status,
              l.cm3_fault_status, l.reset_verified);
     setRow(7, row);
@@ -2428,8 +2464,10 @@ void gmuPrerequisites(const gpb_result &r) {
     gpb_read_gmu_clocks(&io, &scratch, &k);
     // K p<PLL1 MODE> o<OPMODE> l<L_VAL> g<gmu root off><cfg> h<hub root off><cfg>
     //   b<cx_gmu><cxo><hub_cx_int><demet><gcc axi><gcc memnoc> v<GPLL0 vote bits 15/16>
+    static const char kFmtClk[] GP_RO_CONST = "p%08x o%x l%08x g%x%03x h%x%03x b%x%x%x%x%x%x v%x";
+    static const char kFmtClkOn[] GP_RO_CONST = "C s%u f%u l%u u%u/%u p%08x o%x h%03x g%03x";
     if (!k.done) snprintf(row, sizeof row, "K skip");
-    else snprintf(row, sizeof row, "p%08x o%x l%08x g%x%03x h%x%03x b%x%x%x%x%x%x v%x", k.pll1_mode, k.pll1_opmode,
+    else snprintf(row, sizeof row, kFmtClk, k.pll1_mode, k.pll1_opmode,
                   k.pll1_l, k.gmu_cmd >> 31, k.gmu_cfg & 0x7ff, k.hub_cmd >> 31, k.hub_cfg & 0x7ff,
                   gpb_branch_digit(k.cx_gmu), gpb_branch_digit(k.cxo), gpb_branch_digit(k.hub_cx_int),
                   gpb_branch_digit(k.demet), gpb_branch_digit(k.axi), gpb_branch_digit(k.memnoc), (k.gpll0_vote >> 15) & 3);
@@ -2440,12 +2478,12 @@ void gmuPrerequisites(const gpb_result &r) {
         native_gpu_power_stage = 0x61;
         gpb_gmu_clock_on &o = native_gpu_gmu_clock_on;
         gpb_gmu_clocks_on(&io, &scratch, &k, &o);
-        snprintf(row, sizeof row, "C s%u f%u l%u u%u/%u p%08x o%x h%03x g%03x", o.step, o.failed, o.lock_polls, o.hub_polls,
+        snprintf(row, sizeof row, kFmtClkOn, o.step, o.failed, o.lock_polls, o.hub_polls,
                  o.gmu_polls, o.pll1_mode, o.pll1_opmode, o.hub_cfg & 0x7ff, o.gmu_cfg & 0x7ff);
         setRow(5, row);
         gpb_gmu_clocks after;
         gpb_read_gmu_clocks(&io, &scratch, &after);
-        snprintf(row, sizeof row, "p%08x o%x l%08x g%x%03x h%x%03x b%x%x%x%x%x%x v%x", after.pll1_mode, after.pll1_opmode,
+        snprintf(row, sizeof row, kFmtClk, after.pll1_mode, after.pll1_opmode,
                  after.pll1_l, after.gmu_cmd >> 31, after.gmu_cfg & 0x7ff, after.hub_cmd >> 31, after.hub_cfg & 0x7ff,
                  gpb_branch_digit(after.cx_gmu), gpb_branch_digit(after.cxo), gpb_branch_digit(after.hub_cx_int),
                  gpb_branch_digit(after.demet), gpb_branch_digit(after.axi), gpb_branch_digit(after.memnoc),
