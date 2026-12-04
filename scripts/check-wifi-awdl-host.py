@@ -42,6 +42,12 @@ struct MockDriver {
   int sleep_quiesce_calls = 0;
   int wake_calls = 0;
   int link_up = 0;
+  int tx_action_calls = 0;
+  uint8_t last_tx_dst[6] = {};
+  uint32_t last_tx_freq = 0;
+  std::vector<uint8_t> last_tx_body;
+  int set_service_tlvs_calls = 0;
+  std::vector<uint8_t> last_service_tlvs;
   std::vector<uint32_t> events;
 };
 
@@ -105,6 +111,38 @@ static void m_wake(void *ctx) {
   d->wake_calls++;
 }
 
+static int m_tx_action(void *ctx, const uint8_t *dst_mac, uint32_t freq_mhz,
+                       const uint8_t *action_body, size_t len) {
+  auto *d = static_cast<MockDriver *>(ctx);
+  d->tx_action_calls++;
+  if (dst_mac) memcpy(d->last_tx_dst, dst_mac, 6);
+  else memset(d->last_tx_dst, 0, 6);
+  d->last_tx_freq = freq_mhz;
+  d->last_tx_body.assign(action_body, action_body + len);
+  return 0;
+}
+
+static int m_set_service_tlvs(void *ctx, const uint8_t *tlvs, size_t len) {
+  auto *d = static_cast<MockDriver *>(ctx);
+  d->set_service_tlvs_calls++;
+  if (tlvs && len > 0u) d->last_service_tlvs.assign(tlvs, tlvs + len);
+  else d->last_service_tlvs.clear();
+  return 0;
+}
+
+static void build_peer_traffic(uint8_t *buf, const char *uid, const uint8_t peer_mac[6],
+                               uint32_t active, uint32_t latency = 0u) {
+  memset(buf, 0, SHENG_AWDL_PEER_TRAFFIC_BYTES);
+  uint32_t ver1 = 1u;
+  uint32_t ulen = uid ? static_cast<uint32_t>(strlen(uid)) : 0u;
+  memcpy(buf, &ver1, 4u);
+  if (peer_mac) memcpy(buf + SHENG_AWDL_PEER_TRAFFIC_ADDR_OFF, peer_mac, 6u);
+  memcpy(buf + SHENG_AWDL_PEER_TRAFFIC_UID_LEN_OFF, &ulen, 4u);
+  if (uid && ulen > 0u) memcpy(buf + SHENG_AWDL_PEER_TRAFFIC_UID_OFF, uid, ulen < 128u ? ulen : 128u);
+  memcpy(buf + SHENG_AWDL_PEER_TRAFFIC_LATENCY_OFF, &latency, 4u);
+  memcpy(buf + SHENG_AWDL_PEER_TRAFFIC_ACTIVE_OFF, &active, 4u);
+}
+
 int main() {
   // 1. Derived LAA MAC must be valid unicast LAA and distinct from primary en0 MAC.
   const uint8_t en0_mac[6] = { 0x02, 0x44, 0x55, 0x66, 0x77, 0x88 };
@@ -123,7 +161,7 @@ int main() {
   sheng_awdl_state_init(&st, en0_mac);
   const struct sheng_awdl_ops ops = {
     &drv, m_configure, m_set_chanseq, m_status_get, m_country_get,
-    m_sleep_quiesce, m_post_event, m_set_link, m_wake
+    m_sleep_quiesce, m_post_event, m_set_link, m_wake, m_tx_action, m_set_service_tlvs
   };
   const struct sheng_awdl_errnos err = { EINVAL, EOPNOTSUPP };
 
@@ -238,18 +276,69 @@ int main() {
     CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == 0);
   }
 
-  // 4b. SET PEER_TRAFFIC_REGISTRATION (164, 184 B, active=1 at offset 0x90) activates AWDL & link.
+  // 4b. Infra-only AirPlay / Media Playing must NEVER wake awdl0 and must suppress
+  //     opportunistic AWDL; active is at offset 0xa8 (NOT 0x90 desired_latency!).
+  const uint8_t peer_a[6] = { 0x02, 0x10, 0x20, 0x30, 0x40, 0x50 };
+  const uint8_t peer_zero[6] = {};
+  {
+    drv.events.clear();
+    // Regression: non-zero desired_latency at +0x90 with active=0 at +0xa8 must NOT wake awdl0.
+    build_peer_traffic(buf, "airdrop", peer_a, 0u, 25u);
+    len = SHENG_AWDL_PEER_TRAFFIC_BYTES;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(drv.configure_calls == 0 && drv.link_up == 0 && st.peer_traffic_active == 0u && st.explicit_awdl_active == 0u);
+
+    // Infra AirPlay / Media Playing / AirPlay Sink Mode must NOT wake awdl0.
+    build_peer_traffic(buf, "Active AirPlay over Infrastructure", peer_zero, 1u, 10u);
+    len = SHENG_AWDL_PEER_TRAFFIC_BYTES;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(drv.configure_calls == 0 && drv.link_up == 0 && st.sync_enabled == 0u);
+    CHECK(st.infra_airplay_active == 1u && st.peer_traffic_active == 0u);
+
+    build_peer_traffic(buf, "Media Playing", peer_zero, 1u);
+    len = SHENG_AWDL_PEER_TRAFFIC_BYTES;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
+    build_peer_traffic(buf, "AirPlay Sink Mode", peer_zero, 1u);
+    len = SHENG_AWDL_PEER_TRAFFIC_BYTES;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.infra_airplay_active == 3u && drv.configure_calls == 0 && drv.link_up == 0);
+
+    // Duplicate infra registration deduplicates (still 3, not 4).
+    build_peer_traffic(buf, "Active AirPlay over Infrastructure", peer_zero, 1u);
+    len = SHENG_AWDL_PEER_TRAFFIC_BYTES;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.infra_airplay_active == 3u);
+
+    // While infra AirPlay is active, opportunistic discovery stays suppressed.
+    build_peer_traffic(buf, "Fast AWDL Discovery", peer_zero, 1u);
+    len = SHENG_AWDL_PEER_TRAFFIC_BYTES;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.peer_traffic_active == 1u && st.explicit_awdl_active == 0u);
+    CHECK(drv.configure_calls == 0 && drv.link_up == 0 && st.sync_enabled == 0u);
+
+    // Clear opportunistic + infra registrations back to idle.
+    for (const char *tag : { "Fast AWDL Discovery", "Active AirPlay over Infrastructure", "Media Playing", "AirPlay Sink Mode" }) {
+      build_peer_traffic(buf, tag, peer_zero, 0u);
+      len = SHENG_AWDL_PEER_TRAFFIC_BYTES;
+      CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
+    }
+    CHECK(st.infra_airplay_active == 0u && st.peer_traffic_active == 0u && drv.configure_calls == 0 && drv.link_up == 0);
+  }
+
+  // 4c. SET PEER_TRAFFIC_REGISTRATION (164, 184 B, active=1 at offset 0xa8) for AirDrop
+  //     activates AWDL & link, and deduplicates repeat registrations.
   drv.events.clear();
-  memset(buf, 0, 184);
-  uint32_t ver1 = 1u, active1 = 1u;
-  memcpy(buf, &ver1, 4);
-  memcpy(buf + 0x90, &active1, 4);
-  len = 184;
+  uint32_t ver1 = 1u;
+  build_peer_traffic(buf, "airdrop", peer_a, 1u);
+  len = SHENG_AWDL_PEER_TRAFFIC_BYTES;
   CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
   CHECK(drv.configure_calls == 1 && drv.last_enable == 1 && drv.last_mode == 1u && drv.link_up == 1);
-  CHECK(st.peer_traffic_active == 1u && st.sync_enabled == 1u && st.oper_mode == SHENG_AWDL_OPER_MODE_AUTO);
+  CHECK(st.peer_traffic_active == 1u && st.explicit_awdl_active == 1u && st.sync_enabled == 1u && st.oper_mode == SHENG_AWDL_OPER_MODE_AUTO);
   CHECK(drv.events.size() == 1u && drv.events[0] == SHENG_A80211_EV_AWDL_SYNC_STATE);
   CHECK(SHENG_A80211_EV_AWDL_SYNC_STATE == 46);
+  // Duplicate registration must NOT leak refcount.
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
+  CHECK(st.peer_traffic_active == 1u && st.explicit_awdl_active == 1u && drv.configure_calls == 1);
 
   // GET OPER_MODE (217) must stay AUTO (0), NOT leak driver internal mode (1).
   {
@@ -307,14 +396,13 @@ int main() {
     CHECK(len == 24u && sync_st[0] == 1u && sync_st[1] == 2u);
   }
 
-  // 5b. Unregistering PEER_TRAFFIC (active=0) turns AWDL OFF; demand arriving while SUSPENDED
-  //     stays suppressed until RESUME (AUTO); SYNC_ENABLED (117, 12 B offset +8) respects SUSPEND.
+  // 5b. Unregistering PEER_TRAFFIC (active=0 at +0xa8, even with non-zero latency at +0x90) turns AWDL OFF;
+  //     demand arriving while SUSPENDED stays suppressed until RESUME (AUTO); SYNC_ENABLED (117) respects SUSPEND.
   {
-    memset(buf, 0, 184);
-    memcpy(buf, &ver1, 4);
-    len = 184;
+    build_peer_traffic(buf, "airdrop", peer_a, 0u, 99u);
+    len = SHENG_AWDL_PEER_TRAFFIC_BYTES;
     CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
-    CHECK(st.peer_traffic_active == 0u && st.sync_enabled == 0u && drv.last_enable == 0 && drv.link_up == 0);
+    CHECK(st.peer_traffic_active == 0u && st.explicit_awdl_active == 0u && st.sync_enabled == 0u && drv.last_enable == 0 && drv.link_up == 0);
 
     // Suspend while OFF, then send PEER_TRAFFIC(active=1) + SYNC_ENABLED(1): must stay OFF.
     uint32_t suspend_req[2] = { 0u, SHENG_AWDL_OPER_MODE_SUSPENDED };
@@ -323,10 +411,8 @@ int main() {
     CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == 0);
     int cfg_before = drv.configure_calls;
 
-    memset(buf, 0, 184);
-    memcpy(buf, &ver1, 4);
-    memcpy(buf + 0x90, &active1, 4);
-    len = 184;
+    build_peer_traffic(buf, "airdrop", peer_a, 1u);
+    len = SHENG_AWDL_PEER_TRAFFIC_BYTES;
     CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
     CHECK(st.peer_traffic_active == 1u && st.sync_enabled == 0u && drv.configure_calls == cfg_before && drv.link_up == 0);
 
@@ -351,10 +437,8 @@ int main() {
     CHECK(drv.last_enable == 0 && drv.link_up == 0 && st.sync_enabled == 0u && st.sync_requested == 0u && st.peer_traffic_active == 0u);
 
     // Re-activate via PEER_TRAFFIC(active=1) for downstream chanseq/sleep tests.
-    memset(buf, 0, 184);
-    memcpy(buf, &ver1, 4);
-    memcpy(buf + 0x90, &active1, 4);
-    len = 184;
+    build_peer_traffic(buf, "airdrop", peer_a, 1u);
+    len = SHENG_AWDL_PEER_TRAFFIC_BYTES;
     CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
     CHECK(drv.last_enable == 1 && drv.link_up == 1 && st.peer_traffic_active == 1u);
   }
@@ -377,10 +461,179 @@ int main() {
   CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SYNC_CHANSEQ, &val, &len, buf, sizeof(buf)) == 0);
   CHECK(drv.st.chanseq[0] == 6u && drv.st.chanseq[4] == 44u && drv.st.chanseq[8] == 149u);
 
-  // 7. SERVICE_PARAMS (239) succeeds, ELECTION_PARAMS (155, 56 B), STATISTICS (223, 3752 B),
-  //    SOCIAL_SLOTS (163, 8 B), SYNC_PARAMS (116, 24 B), PEER_DB (203).
-  len = 16;
+  // 7. Corrected 26C5035r IOCTLs: SERVICE_PARAMS (119, 44 B), PEER_SVC_REQ (120),
+  //    OOB_REQ (149) / OOB_AUTO_REQ (225) / OOB_SEC_PAYLOAD (342), SYNC_TEMPLATE (151),
+  //    AWDL_ADVERTISERS (229, 44 B), USERSPACE_P2P_OPTIONS (389), UPDATE_SVC_COUNT (395),
+  //    MI_BITMAP (416), CONFIG (432), MAC_IN_USE (495), WOW_LPAS (496), VIRTUAL_IF_STATE (503).
+  memset(buf, 0, 44);
+  memcpy(buf, &ver1, 4);
+  buf[4] = 0x55u;
+  len = 44;
   CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SERVICE_PARAMS, &val, &len, buf, sizeof(buf)) == 0);
+  memset(buf, 0, 44);
+  len = 44;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_SERVICE_PARAMS, &val, &len, buf, sizeof(buf)) == 0);
+  CHECK(len == 44u && buf[4] == 0x55u);
+
+  // PEER_SVC_REQ (120): local 0x01 Service Request + 0x02 Service Response -> set_service_tlvs + tx_action + dedup + delete.
+  {
+    const uint8_t tlv1[] = { 0x01u, 0x04u, 0x00u, 0xdeu, 0xadu, 0xbeu, 0xefu };
+    const uint8_t tlv2[] = { 0x02u, 0x03u, 0x00u, 0x11u, 0x22u, 0x33u };
+    memset(buf, 0, 64);
+    memcpy(buf, &ver1, 4);
+    uint16_t dlen = sizeof(tlv1) + sizeof(tlv2);
+    memcpy(buf + 16, &dlen, 2);
+    memcpy(buf + 20, tlv1, sizeof(tlv1));
+    memcpy(buf + 20 + sizeof(tlv1), tlv2, sizeof(tlv2));
+    len = 20u + dlen;
+    int tx0 = drv.tx_action_calls, svc0 = drv.set_service_tlvs_calls;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_SVC_REQ, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.active_service_count == 2u && st.service_tlvs_len == dlen);
+    CHECK(drv.set_service_tlvs_calls == svc0 + 1 && drv.last_service_tlvs.size() == dlen);
+    CHECK(drv.tx_action_calls == tx0 + 1 && drv.last_tx_body.size() == 16u + dlen);
+    CHECK(drv.last_tx_body[0] == 0x7fu && drv.last_tx_body[1] == 0x00u && drv.last_tx_body[2] == 0x17u &&
+          drv.last_tx_body[3] == 0xf2u && drv.last_tx_body[4] == 0x08u && drv.last_tx_body[5] == 0x10u);
+    const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    CHECK(memcmp(drv.last_tx_dst, bcast, 6) == 0 && drv.last_tx_freq == 5745u);
+
+    // Duplicate add must deduplicate without growing service_tlvs_len.
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_SVC_REQ, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.active_service_count == 2u && st.service_tlvs_len == dlen);
+
+    // Unicast service request to specific peer sends to peer MAC without altering broadcast list.
+    const uint8_t unicast_peer[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+    memcpy(buf + 4, unicast_peer, 6);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_SVC_REQ, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(memcmp(drv.last_tx_dst, unicast_peer, 6) == 0 && st.active_service_count == 2u);
+
+    // Delete tlv1 only -> tlv2 remains; then delete all (delete_request=1, data_len=0).
+    memset(buf, 0, 64);
+    memcpy(buf, &ver1, 4);
+    buf[10] = 1u;
+    uint16_t d1 = sizeof(tlv1);
+    memcpy(buf + 16, &d1, 2);
+    memcpy(buf + 20, tlv1, sizeof(tlv1));
+    len = 20u + d1;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_SVC_REQ, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.active_service_count == 1u && st.service_tlvs_len == sizeof(tlv2));
+    uint16_t d0 = 0u;
+    memcpy(buf + 16, &d0, 2);
+    len = 20u;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_SVC_REQ, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.active_service_count == 0u && st.service_tlvs_len == 0u && drv.last_service_tlvs.empty());
+  }
+
+  // OOB_REQ (149) / OOB_AUTO_REQ (225) / OOB_SEC_PAYLOAD (342): routes embedded AWDL Action Frame via tx_action.
+  {
+    const uint8_t dst_oob[6] = { 0x02, 0x33, 0x44, 0x55, 0x66, 0x77 };
+    memset(buf, 0, 64);
+    memcpy(buf, &ver1, 4);
+    memcpy(buf + 4, dst_oob, 6);
+    uint16_t ch44 = 44u;
+    memcpy(buf + 20, &ch44, 2);
+    const uint8_t af_oob[20] = {
+      0x7f, 0x00, 0x17, 0xf2, 0x08, 0x10, 0x03, 0x00,
+      0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+      0x01, 0x01, 0x00, 0x42
+    };
+    memcpy(buf + 24, af_oob, sizeof(af_oob));
+    len = 24u + sizeof(af_oob);
+    int tx0 = drv.tx_action_calls;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OOB_REQ, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(drv.tx_action_calls == tx0 + 1 && drv.last_tx_freq == 5220u);
+    CHECK(memcmp(drv.last_tx_dst, dst_oob, 6) == 0 && drv.last_tx_body.size() == sizeof(af_oob));
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OOB_AUTO_REQ, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(drv.tx_action_calls == tx0 + 2);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OOB_SEC_PAYLOAD, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(drv.tx_action_calls == tx0 + 3);
+  }
+
+  // SYNC_FRAME_TEMPLATE (151): stores template & extracts embedded service TLVs after 16-byte AF header.
+  {
+    const uint8_t tmpl[22] = {
+      0x7f, 0x00, 0x17, 0xf2, 0x08, 0x10, 0x03, 0x00,
+      0, 0, 0, 0, 0, 0, 0, 0,
+      0x02, 0x03, 0x00, 0xaa, 0xbb, 0xcc
+    };
+    memcpy(buf, tmpl, sizeof(tmpl));
+    len = sizeof(tmpl);
+    int svc0 = drv.set_service_tlvs_calls;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SYNC_TEMPLATE, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(drv.set_service_tlvs_calls == svc0 + 1 && drv.last_service_tlvs.size() == 6u && drv.last_service_tlvs[0] == 0x02u);
+    memset(buf, 0, 32);
+    len = 32;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_SYNC_TEMPLATE, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(len == sizeof(tmpl) && memcmp(buf, tmpl, sizeof(tmpl)) == 0);
+  }
+
+  // AWDL_ADVERTISERS (229, 44 B): valid 44 B deduplicates & wrong len fails with EINVAL.
+  {
+    memset(buf, 0, 44);
+    const uint8_t adv_mac[6] = { 0x02, 0x71, 0x72, 0x73, 0x74, 0x75 };
+    memcpy(buf + 38, adv_mac, 6);
+    len = 40;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_ADVERTISERS, &val, &len, buf, sizeof(buf)) == EINVAL);
+    len = 44;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_ADVERTISERS, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.active_advertiser_count == 1u);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_ADVERTISERS, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.active_advertiser_count == 1u);
+    memset(buf + 38, 0, 6);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_ADVERTISERS, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.active_advertiser_count == 0u);
+  }
+
+  // USERSPACE_P2P_OPTIONS (389), AWDL_UPDATE_SVC_COUNT (395), MI_BITMAP (416), CONFIG (432),
+  // AWDL_MAC_IN_USE (495), WOW_LPAS_CONFIG (496), VIRTUAL_IF_STATE (503) — NONE blocked as NAN!
+  {
+    uint64_t p2p_flags = 0x123456789abcdef0ULL;
+    memset(buf, 0, 16);
+    memcpy(buf, &ver1, 4);
+    memcpy(buf + 8, &p2p_flags, 8);
+    len = 16;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_USERSPACE_P2P_OPTIONS, &val, &len, buf, sizeof(buf)) == 0);
+    memset(buf, 0, 16);
+    len = 16;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_USERSPACE_P2P_OPTIONS, &val, &len, buf, sizeof(buf)) == 0);
+    uint64_t got_flags = 0;
+    memcpy(&got_flags, buf + 8, 8);
+    CHECK(len == 16u && got_flags == p2p_flags);
+
+    uint32_t svc_cnt[2] = { 1u, 3u };
+    memcpy(buf, svc_cnt, sizeof(svc_cnt));
+    len = 8;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_UPDATE_SVC_COUNT, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.userspace_service_count == 3u);
+    svc_cnt[1] = 0u;
+    memcpy(buf, svc_cnt, sizeof(svc_cnt));
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_UPDATE_SVC_COUNT, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.userspace_service_count == 0u);
+
+    uint32_t mi[2] = { 1u, 0x5a5au };
+    memcpy(buf, mi, sizeof(mi));
+    len = 8;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_MI_BITMAP, &val, &len, buf, sizeof(buf)) == 0);
+    memset(buf, 0, 8);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_MI_BITMAP, &val, &len, buf, sizeof(buf)) == 0);
+    uint32_t mi_out[2] = {};
+    memcpy(mi_out, buf, sizeof(mi_out));
+    CHECK(mi_out[1] == 0x5a5au);
+
+    len = 16;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_CONFIG, &val, &len, buf, sizeof(buf)) == 0);
+    uint32_t mac_use[2] = { 1u, 1u };
+    memcpy(buf, mac_use, sizeof(mac_use));
+    len = 8;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_MAC_IN_USE, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.mac_in_use == 1u);
+    len = 8;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_WOW_LPAS_CONFIG, &val, &len, buf, sizeof(buf)) == 0);
+    len = 16;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_VIRTUAL_IF_STATE, &val, &len, buf, sizeof(buf)) == EINVAL);
+    len = 20;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_VIRTUAL_IF_STATE, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.nan_rejects == 0u);
+  }
 
   len = 56;
   CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_ELECTION_PARAMS, &val, &len, buf, sizeof(buf)) == 0);
@@ -436,7 +689,10 @@ int main() {
   CHECK(elapsed_ms < 50);
   CHECK(drv.sleep_quiesce_calls == 1);
   CHECK(drv.link_up == 0);
-  CHECK(st.sleep_acks == 1u && st.power_on == 0u && st.sleeping == 1u && st.peer_traffic_active == 0u);
+  CHECK(st.sleep_acks == 1u && st.power_on == 0u && st.sleeping == 1u &&
+        st.peer_traffic_active == 0u && st.explicit_awdl_active == 0u &&
+        st.infra_airplay_active == 0u && st.active_service_count == 0u &&
+        st.active_advertiser_count == 0u && drv.last_service_tlvs.empty());
   CHECK(drv.events.size() == 2u);
   CHECK(drv.events[0] == SHENG_A80211_EV_POWER_CHANGED);
   CHECK(drv.events[1] == SHENG_A80211_EV_DRIVER_AVAILABLE);
@@ -543,6 +799,80 @@ int main() {
     CHECK(sheng_awdl_iouc_ring_write(ring, kTestRing, &rstate, &seq, 1u, "awdl0", nullptr, 0u, 0ULL, 0ULL) == 0);
     rstate.read_offset = 0u; rstate.write_offset = 0u;
     CHECK(sheng_awdl_iouc_ring_write(ring, kTestRing, &rstate, &seq, 1u, "awdl0", chunk, SHENG_AWDL_IOUC_MAX_PAYLOAD + 1u, 0ULL, 0ULL) == 0);
+
+    // 12. Event 0x30 (48) apple80211_act_frm_hdr (0x48 B) exact ABI layout + IOUC ring delivery.
+    static_assert(sizeof(sheng_awdl_act_frm_hdr) == 0x48u, "apple80211_act_frm_hdr must be 72 bytes");
+    static_assert(offsetof(sheng_awdl_act_frm_hdr, mac_address) == 0x00u, "mac_address offset");
+    static_assert(offsetof(sheng_awdl_act_frm_hdr, bssid) == 0x06u, "bssid offset");
+    static_assert(offsetof(sheng_awdl_act_frm_hdr, channel_version) == 0x0cu, "channel_version offset");
+    static_assert(offsetof(sheng_awdl_act_frm_hdr, channel) == 0x10u, "channel offset");
+    static_assert(offsetof(sheng_awdl_act_frm_hdr, channel_flags) == 0x14u, "channel_flags offset");
+    static_assert(offsetof(sheng_awdl_act_frm_hdr, flags) == 0x18u, "flags offset");
+    static_assert(offsetof(sheng_awdl_act_frm_hdr, dwell_time) == 0x1cu, "dwell_time offset");
+    static_assert(offsetof(sheng_awdl_act_frm_hdr, lifetime) == 0x20u, "lifetime offset");
+    static_assert(offsetof(sheng_awdl_act_frm_hdr, token) == 0x24u, "token offset");
+    static_assert(offsetof(sheng_awdl_act_frm_hdr, rate) == 0x28u, "rate offset");
+    static_assert(offsetof(sheng_awdl_act_frm_hdr, rssi) == 0x2cu, "rssi offset");
+    static_assert(offsetof(sheng_awdl_act_frm_hdr, mactime) == 0x30u, "mactime offset");
+    static_assert(offsetof(sheng_awdl_act_frm_hdr, tsf) == 0x38u, "tsf offset");
+    static_assert(offsetof(sheng_awdl_act_frm_hdr, chain_rssi_present) == 0x40u, "chain_rssi_present offset");
+    static_assert(offsetof(sheng_awdl_act_frm_hdr, chain_rssi) == 0x44u, "chain_rssi offset");
+    CHECK(SHENG_A80211_EV_AWDL_AF_RX == 0x30u);
+
+    struct nw_wifi_awdl_action_meta meta{};
+    const uint8_t src_peer[6] = { 0x02, 0xde, 0xad, 0xbe, 0xef, 0x01 };
+    memcpy(meta.src_mac, src_peer, 6);
+    memcpy(meta.bssid, kShengAwdlBssid, 6);
+    meta.rssi_dbm = -47;
+    meta.subtype = 0x03u;
+    meta.freq_mhz = 5745u;
+    meta.rx_ts_us = 0x0000000123456789ULL;
+    const uint8_t af_body[22] = {
+      0x7f, 0x00, 0x17, 0xf2, 0x08, 0x10, 0x03, 0x00,
+      0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+      0x02, 0x03, 0x00, 0x41, 0x42, 0x43
+    };
+    uint8_t ev_buf[256];
+    size_t ev_len = 0;
+    CHECK(sheng_awdl_build_af_rx_event(&meta, af_body, sizeof(af_body), ev_buf, sizeof(ev_buf), &ev_len) == 1);
+    CHECK(ev_len == 0x48u + sizeof(af_body));
+    sheng_awdl_act_frm_hdr hdr{};
+    memcpy(&hdr, ev_buf, sizeof(hdr));
+    CHECK(memcmp(hdr.mac_address, src_peer, 6) == 0);
+    CHECK(memcmp(hdr.bssid, kShengAwdlBssid, 6) == 0);
+    CHECK(hdr.channel_version == 1u && hdr.channel == 149u);
+    CHECK((hdr.channel_flags & SHENG_APPLE80211_C_FLAG_5GHZ) != 0 &&
+          (hdr.channel_flags & SHENG_APPLE80211_C_FLAG_20MHZ) != 0);
+    CHECK(hdr.rate == 6000u && hdr.rssi == -47);
+    CHECK(hdr.mactime == 0x23456789u && hdr.tsf == 0x0000000123456789ULL);
+    CHECK(hdr.chain_rssi_present == 0 && hdr.chain_rssi == 0);
+    CHECK(memcmp(ev_buf + 0x48u, af_body, sizeof(af_body)) == 0);
+
+    // Push event 0x30 through the IOUC event ring and verify consumer receives exact bytes.
+    CHECK(sheng_awdl_iouc_ring_write(ring, kTestRing, &rstate, &seq,
+                                     SHENG_A80211_EV_AWDL_AF_RX, "awdl0",
+                                     ev_buf, ev_len, 1700000001ULL, 555ULL) == 1);
+    uint32_t af_code = 0; uint16_t af_seq = 0; std::vector<uint8_t> af_out;
+    CHECK(consume_one(af_code, af_seq, af_out));
+    CHECK(af_code == 0x30u && af_out.size() == ev_len && memcmp(af_out.data(), ev_buf, ev_len) == 0);
+
+    // Fallback defaults: zero bssid -> AWDL BSSID, zero rssi -> -50, zero freq -> ch 6 2GHz.
+    struct nw_wifi_awdl_action_meta meta_def{};
+    memcpy(meta_def.src_mac, src_peer, 6);
+    CHECK(sheng_awdl_build_af_rx_event(&meta_def, af_body, sizeof(af_body), ev_buf, sizeof(ev_buf), &ev_len) == 1);
+    memcpy(&hdr, ev_buf, sizeof(hdr));
+    CHECK(memcmp(hdr.bssid, kShengAwdlBssid, 6) == 0 && hdr.rssi == -50 && hdr.channel == 6u &&
+          (hdr.channel_flags & SHENG_APPLE80211_C_FLAG_2GHZ) != 0);
+
+    // Bad OUI, version 0, truncated, and too-small output buffer must be rejected cleanly.
+    uint8_t bad_af[22];
+    memcpy(bad_af, af_body, sizeof(bad_af));
+    bad_af[4] = 0x09u;
+    CHECK(sheng_awdl_build_af_rx_event(&meta, bad_af, sizeof(bad_af), ev_buf, sizeof(ev_buf), &ev_len) == 0);
+    bad_af[4] = 0x08u; bad_af[5] = 0x00u;
+    CHECK(sheng_awdl_build_af_rx_event(&meta, bad_af, sizeof(bad_af), ev_buf, sizeof(ev_buf), &ev_len) == 0);
+    CHECK(sheng_awdl_build_af_rx_event(&meta, af_body, 15u, ev_buf, sizeof(ev_buf), &ev_len) == 0);
+    CHECK(sheng_awdl_build_af_rx_event(&meta, af_body, sizeof(af_body), ev_buf, 0x48u + 4u, &ev_len) == 0);
   }
 
   printf("PASS: check-wifi-awdl-host (%d checks, sleep-ack=%lld ms)\n", g_checks, (long long)elapsed_ms);
@@ -602,6 +932,12 @@ def main():
         raise SystemExit("FAIL: WifiAwdl.cpp opsCountryGet must inspect 802.11d Country IEs from cached BSSes")
     if "sheng_ethernet_awdl_post_event(code, payload, length);" not in awdl_src:
         raise SystemExit("FAIL: WifiAwdl.cpp postAwdlEvent must push events to the awdl0 IOUC event pipe")
+    for bridge_sym in ("onAwdlActionRx", "nw_wifi_awdl_tx_action", "nw_wifi_awdl_set_service_tlvs", "SHENG_A80211_EV_AWDL_AF_RX"):
+        if bridge_sym not in awdl_src:
+            raise SystemExit(f"FAIL: WifiAwdl.cpp must wire {bridge_sym}")
+    net_src = (ROOT / "package/WifiNet.cpp").read_text()
+    if "kVirtualIfState = 503" not in net_src or "sizeof(assoc_event27) == 548" not in net_src:
+        raise SystemExit("FAIL: WifiNet.cpp must handle kVirtualIfState = 503 and 548-byte assoc_event27")
     for ctrl_const in (
         "SHENG_A80211_AWDL_SYNC_ENABLED",
         "SHENG_A80211_AWDL_SERVICES",

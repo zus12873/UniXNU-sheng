@@ -64,14 +64,19 @@ uint32_t gAwdlLogged[1024 / 32];
 uint32_t gAwdlCtrlLogCount;
 uint32_t gAwdlStateLogCount;
 uint32_t gAwdlTxCount, gAwdlTxDrop, gAwdlRxCount, gAwdlRxDrop;
+uint32_t gAwdlAfRxCount, gAwdlAfRxDrop;
 
 bool isKeyAwdlCtrlType(int32_t type) {
   switch (type) {
   case SHENG_A80211_AWDL_SYNC_ENABLED:   // 117
+  case SHENG_A80211_AWDL_SERVICE_PARAMS: // 119
+  case SHENG_A80211_AWDL_PEER_SVC_REQ:   // 120
+  case SHENG_A80211_AWDL_OOB_REQ:        // 149
   case SHENG_A80211_AWDL_SERVICES:       // 162
+  case SHENG_A80211_AWDL_PEER_TRAFFIC:   // 164
   case SHENG_A80211_AWDL_OPER_MODE:      // 217
-  case SHENG_A80211_AWDL_TX_ACTION:      // 229
-  case SHENG_A80211_AWDL_SERVICE_PARAMS: // 239
+  case SHENG_A80211_AWDL_OOB_AUTO_REQ:   // 225
+  case SHENG_A80211_AWDL_TX_ACTION:      // 229 (AWDL_ADVERTISERS)
     return true;
   default:
     return false;
@@ -89,21 +94,23 @@ void awdlLog(int level, const char *fmt, ...) {
 }
 
 void postAwdlEvent(void *, uint32_t code, const void *payload, size_t length) {
-  char name[16] = "awdl0";
-  struct kev_msg msg;
-  memset(&msg, 0, sizeof msg);
-  msg.vendor_code = KEV_VENDOR_APPLE;
-  msg.kev_class = 6;
-  msg.kev_subclass = 1;
-  msg.event_code = code;
-  msg.dv[0].data_length = sizeof name;
-  msg.dv[0].data_ptr = name;
-  if (payload && length > 0) {
-    msg.dv[1].data_length = static_cast<uint32_t>(length);
-    msg.dv[1].data_ptr = const_cast<void *>(payload);
+  if (code != SHENG_A80211_EV_AWDL_AF_RX) {
+    char name[16] = "awdl0";
+    struct kev_msg msg;
+    memset(&msg, 0, sizeof msg);
+    msg.vendor_code = KEV_VENDOR_APPLE;
+    msg.kev_class = 6;
+    msg.kev_subclass = 1;
+    msg.event_code = code;
+    msg.dv[0].data_length = sizeof name;
+    msg.dv[0].data_ptr = name;
+    if (payload && length > 0) {
+      msg.dv[1].data_length = static_cast<uint32_t>(length);
+      msg.dv[1].data_ptr = const_cast<void *>(payload);
+    }
+    const int error = sheng_awdl_kev_post(&msg);
+    if (error) awdlLog(4, "wifi-awdl: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
   }
-  const int error = sheng_awdl_kev_post(&msg);
-  if (error) awdlLog(4, "wifi-awdl: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
   sheng_ethernet_awdl_post_event(code, payload, length);
 }
 
@@ -156,6 +163,12 @@ void opsSetLink(void *, int up) {
 void opsWakeWorker(void *) {
   sheng_wifi_wake();
 }
+int opsTxAction(void *, const uint8_t *dst_mac, uint32_t freq_mhz, const uint8_t *action_body, size_t len) {
+  return nw_wifi_awdl_tx_action(dst_mac, freq_mhz, action_body, len);
+}
+int opsSetServiceTlvs(void *, const uint8_t *tlvs, size_t len) {
+  return nw_wifi_awdl_set_service_tlvs(tlvs, len);
+}
 
 const sheng_awdl_ops kAwdlOps = {
   nullptr,
@@ -167,6 +180,8 @@ const sheng_awdl_ops kAwdlOps = {
   postAwdlEvent,
   opsSetLink,
   opsWakeWorker,
+  opsTxAction,
+  opsSetServiceTlvs,
 };
 
 const sheng_awdl_errnos kAwdlErrnos = { EINVAL, EOPNOTSUPP };
@@ -228,10 +243,33 @@ void onAwdlBtCoexChanged(int ch6_active) {
   if (sheng_bt_set_awdl_coex) sheng_bt_set_awdl_coex(ch6_active);
 }
 
+void onAwdlActionRx(const struct nw_wifi_awdl_action_meta *meta,
+                    const uint8_t *action_body, size_t len) {
+  if (!meta || !action_body || len < 16u || len > SHENG_AWDL_AF_RX_MAX_BODY) {
+    gAwdlAfRxDrop++;
+    return;
+  }
+  const size_t total = SHENG_AWDL_ACT_FRM_HDR_BYTES + len;
+  uint8_t *ev = static_cast<uint8_t *>(IOMallocData(total));
+  if (!ev) {
+    gAwdlAfRxDrop++;
+    return;
+  }
+  size_t outLen = 0u;
+  if (sheng_awdl_build_af_rx_event(meta, action_body, len, ev, total, &outLen)) {
+    postAwdlEvent(nullptr, SHENG_A80211_EV_AWDL_AF_RX, ev, outLen);
+    gAwdlAfRxCount++;
+  } else {
+    gAwdlAfRxDrop++;
+  }
+  IOFreeData(ev, total);
+}
+
 const struct nw_wifi_awdl_events kAwdlDriverEvents = {
   onAwdlRx,
   onAwdlStateChanged,
   onAwdlBtCoexChanged,
+  onAwdlActionRx,
 };
 
 int awdlOutput(mbuf_t m) {

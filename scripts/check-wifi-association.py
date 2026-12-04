@@ -31,6 +31,7 @@ auth = 'int auth(apple80211req &rq) { uint32_t w[4]{}; w[0]' + section('case kAu
 ps_helper = 'uint32_t effective_power_save()' + section('uint32_t effective_power_save()', 'int map_state(')
 ps_set = 'int powersave_set(apple80211req &rq) {' + section('case kPowerSave: {', 'case kScanCacheClear:') + '\n'
 ps_get = 'int powersave_get(apple80211req &rq) { return answer_value(' + section('case kPowerSave: return answer_value(', 'case kCardCaps:') + '}\n'
+vif_set = 'int virtual_if_state_set(apple80211req &rq) {' + section('case kVirtualIfState: {', 'case kProtocolCleanupComplete:') + '\n'
 cleanup_set = 'int protocol_cleanup_set(apple80211req &rq) {' + section('case kProtocolCleanupComplete: {', 'default: return EOPNOTSUPP;') + '\n'
 channels_info_get = 'int channels_info_get(apple80211req &rq) {' + section('case kChannelsInfo: {', 'case kDeviceTypeInDhcpAllow:') + '\n'
 dhcp_allow_get = 'int dhcp_allow_get(apple80211req &rq) {' + section('case kDeviceTypeInDhcpAllow: {', 'case kConnectionId:') + '\n'
@@ -65,6 +66,7 @@ static uint64_t continuous_ms() { return mock_now_ms; }
 static constexpr uint32_t kScanReq = 10, kScanTypeCached = 3;
 static bool gPower = true, gLinkSuppressed, gAssocModern, gJoinPending;
 static uint32_t gConnectionId, gLastCleanedConnectionId;
+static uint32_t gVirtualIfState[5];
 static int gAssocResult, calls, connect_error;
 static int disconnects;
 static bool disconnect_queued, hold_disconnect;
@@ -217,12 +219,13 @@ int main() {
     on_connect_done(NW_RES_OK);
     assert(gAssocResult == 1 && (if_flags & IFF_RUNNING));
     assert(sent.size() == 5 && sent[1].cls == 6 && sent[1].code == 9);
-    assert(sent[1].data.size() == 556 && !memcmp(sent[1].data.data(), "en0\0", 4));
-    // Offsets and result mapping are from the actual 24A446 IO80211 consumer.
+    assert(sent[1].data.size() == 564 && !memcmp(sent[1].data.data(), "en0\0", 4));
+    // Offsets and result mapping are from the actual 26C5035r IO80211 / wifip2pd consumer (548 B).
     uint32_t actual, valid;
     memcpy(&actual, sent[1].data.data() + 16 + 0x214, 4);
     memcpy(&valid, sent[1].data.data() + 16 + 0x218, 4);
     assert(actual == 1 && valid == 1);
+    assert(!memcmp(sent[1].data.data() + 16 + 0x21c, "\x02\x11\x22\x33\x44\x55", 6));
     int32_t result = -1;
     // Even a same-name request must authenticate; never synthesize success.
     sent.clear(); const int queued = calls;
@@ -286,7 +289,7 @@ int main() {
     assert(sent.empty()); // A callback cannot manufacture authorization from an idle snapshot.
     gJoinPending = true; on_connect_done(NW_RES_BAD_KEY);
     assert(!(if_flags & IFF_RUNNING) && gAssocResult == 21 && sent.size() == 2);
-    assert(sent[1].code == 9 && sent[1].data.size() == 556);
+    assert(sent[1].code == 9 && sent[1].data.size() == 564);
     memcpy(&actual, sent[1].data.data() + 16 + 0x214, 4);
     memcpy(&valid, sent[1].data.data() + 16 + 0x218, 4); assert(actual == 21 && valid == 1);
     // Redundant SET POWER ON while already powered and connected must NOT nuke the live association.
@@ -313,6 +316,20 @@ int main() {
     assert(connection_id_get(crq) == 0 && cid == 1);
     apple80211req pcrq = {sizeof cid, reinterpret_cast<user_addr_t>(&cid)};
     assert(protocol_cleanup_set(pcrq) == 0 && gLastCleanedConnectionId == 1);
+    // kVirtualIfState (503) SET on en0: 20-byte apple80211_virtual_if_state required.
+    {
+        memset(gVirtualIfState, 0, sizeof gVirtualIfState);
+        uint32_t vif[5] = {1u, 6u, 1u, 149u, 0x10u};
+        apple80211req vrq = {sizeof vif, reinterpret_cast<user_addr_t>(vif)};
+        assert(virtual_if_state_set(vrq) == 0);
+        assert(gVirtualIfState[0] == 1u && gVirtualIfState[1] == 6u && gVirtualIfState[3] == 149u);
+        vrq.req_len = 16; assert(virtual_if_state_set(vrq) == EINVAL);
+        vrq.req_len = 24; assert(virtual_if_state_set(vrq) == EINVAL);
+        vrq.req_len = 20; vrq.req_data = 0; assert(virtual_if_state_set(vrq) == EINVAL);
+        vrq.req_data = reinterpret_cast<user_addr_t>(vif); copy_fault = true;
+        assert(virtual_if_state_set(vrq) == EFAULT);
+        copy_fault = false;
+    }
     apple80211req drq = {0, 0, 0, 77};
     assert(dhcp_allow_get(drq) == 0 && drq.req_val == 0);
     uint8_t chbuf[32]; memset(chbuf, 0xaa, sizeof chbuf);
@@ -355,7 +372,7 @@ int main() {
     puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save and Apple80211 status IOCTLs");
 }
 '''
-unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + ps_helper + notifications + callbacks + power + power_get + scan + auth + ps_set + ps_get + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
+unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + ps_helper + notifications + callbacks + power + power_get + scan + auth + ps_set + ps_get + vif_set + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
 (out / 'test.cpp').write_text(unit)
 subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
                 '-fsanitize=address,undefined', '-I', str(root / 'drivers/Ath12kWifi/include'), '-I', str(root / 'package'),
