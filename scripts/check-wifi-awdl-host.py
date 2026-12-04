@@ -184,7 +184,61 @@ int main() {
   CHECK(drv.chanseq_calls == 1 && drv.st.chanseq[0] == 6u && drv.st.chanseq[8] == 149u && drv.st.chanseq[4] == 0u);
   CHECK(drv.events.size() == 1u && drv.events[0] == SHENG_A80211_EV_COUNTRY_CODE);
 
-  // 4. SET PEER_TRAFFIC_REGISTRATION (164, 184 B, active=1 at offset 0x90) activates AWDL & link.
+  // 4a. Idle SUSPEND/RESUME (airportd SUSPEND AWDL during en0 join -> wifip2pd OPER_MODE=2,
+  //     then RESUME -> OPER_MODE=0) must NOT activate AWDL or flap link_on/link_off when idle.
+  {
+    uint32_t mode_out[2] = { 99u, 99u };
+    len = sizeof(mode_out);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == 0);
+    memcpy(mode_out, buf, sizeof(mode_out));
+    CHECK(len == 8u && mode_out[1] == SHENG_AWDL_OPER_MODE_AUTO);
+
+    drv.events.clear();
+    uint32_t suspend_req[2] = { 0u, SHENG_AWDL_OPER_MODE_SUSPENDED };
+    memcpy(buf, suspend_req, sizeof(suspend_req));
+    len = sizeof(suspend_req); val = 0;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(drv.configure_calls == 0 && drv.link_up == 0 && drv.events.empty());
+    CHECK(st.oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED && st.sync_enabled == 0u);
+
+    len = sizeof(mode_out);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == 0);
+    memcpy(mode_out, buf, sizeof(mode_out));
+    CHECK(len == 8u && mode_out[1] == SHENG_AWDL_OPER_MODE_SUSPENDED);
+
+    // Invalid OPER_MODE (>= 3) must return EINVAL without changing state.
+    uint32_t bad_mode_req[2] = { 0u, 3u };
+    memcpy(buf, bad_mode_req, sizeof(bad_mode_req));
+    len = sizeof(bad_mode_req); val = 0;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == EINVAL);
+    CHECK(st.oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED);
+
+    // RESUME (OPER_MODE = 0 AUTO) while idle must keep AWDL OFF (no spurious link_on/link_off).
+    uint32_t auto_req[2] = { 0u, SHENG_AWDL_OPER_MODE_AUTO };
+    memcpy(buf, auto_req, sizeof(auto_req));
+    len = sizeof(auto_req); val = 0;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(drv.configure_calls == 0 && drv.link_up == 0 && drv.events.empty());
+    CHECK(st.oper_mode == SHENG_AWDL_OPER_MODE_AUTO && st.sync_enabled == 0u);
+
+    // MANUAL (OPER_MODE = 1) while idle stays OFF and reports MANUAL on GET.
+    uint32_t manual_req[2] = { 0u, SHENG_AWDL_OPER_MODE_MANUAL };
+    memcpy(buf, manual_req, sizeof(manual_req));
+    len = sizeof(manual_req); val = 0;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(drv.configure_calls == 0 && drv.link_up == 0 && st.oper_mode == SHENG_AWDL_OPER_MODE_MANUAL);
+    len = sizeof(mode_out);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == 0);
+    memcpy(mode_out, buf, sizeof(mode_out));
+    CHECK(len == 8u && mode_out[1] == SHENG_AWDL_OPER_MODE_MANUAL);
+
+    // Back to AUTO (0) before active tests.
+    memcpy(buf, auto_req, sizeof(auto_req));
+    len = sizeof(auto_req); val = 0;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == 0);
+  }
+
+  // 4b. SET PEER_TRAFFIC_REGISTRATION (164, 184 B, active=1 at offset 0x90) activates AWDL & link.
   drv.events.clear();
   memset(buf, 0, 184);
   uint32_t ver1 = 1u, active1 = 1u;
@@ -192,23 +246,118 @@ int main() {
   memcpy(buf + 0x90, &active1, 4);
   len = 184;
   CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
-  CHECK(drv.configure_calls == 1 && drv.last_enable == 1 && drv.link_up == 1);
-  CHECK(st.peer_traffic_active == 1u);
+  CHECK(drv.configure_calls == 1 && drv.last_enable == 1 && drv.last_mode == 1u && drv.link_up == 1);
+  CHECK(st.peer_traffic_active == 1u && st.sync_enabled == 1u && st.oper_mode == SHENG_AWDL_OPER_MODE_AUTO);
   CHECK(drv.events.size() == 1u && drv.events[0] == SHENG_A80211_EV_AWDL_SYNC_STATE);
   CHECK(SHENG_A80211_EV_AWDL_SYNC_STATE == 46);
 
-  // 5. SET OPER_MODE (217) = 2 updates mode and GET SYNC_STATE (134, 24 B) reports MASTER (2).
-  uint32_t mode_req[2] = { 1u, 2u };
-  memcpy(buf, mode_req, sizeof(mode_req));
-  len = sizeof(mode_req); val = 0;
-  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == 0);
-  CHECK(drv.last_mode == 2u);
+  // GET OPER_MODE (217) must stay AUTO (0), NOT leak driver internal mode (1).
+  {
+    uint32_t mode_out[2] = { 99u, 99u };
+    len = sizeof(mode_out);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == 0);
+    memcpy(mode_out, buf, sizeof(mode_out));
+    CHECK(len == 8u && mode_out[1] == SHENG_AWDL_OPER_MODE_AUTO);
 
-  len = 24;
-  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_SYNC_STATE, &val, &len, buf, sizeof(buf)) == 0);
-  uint32_t sync_st[2] = {};
-  memcpy(sync_st, buf, sizeof(sync_st));
-  CHECK(len == 24u && sync_st[0] == 1u && sync_st[1] == 2u);
+    // GET SYNC_ENABLED (117, 12 B) reports enabled=1 at offset +8 (w[2]), matching wifip2pd.
+    uint32_t sync_en[3] = {};
+    len = sizeof(sync_en);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_SYNC_ENABLED, &val, &len, buf, sizeof(buf)) == 0);
+    memcpy(sync_en, buf, sizeof(sync_en));
+    CHECK(len == 12u && sync_en[0] == 1u && sync_en[2] == 1u);
+  }
+
+  // 5a. Active AWDL -> SUSPEND (OPER_MODE = 2) quiesces radio & drops link;
+  //     RESUME (OPER_MODE = 0 AUTO) re-activates because peer_traffic_active > 0.
+  {
+    drv.events.clear();
+    uint32_t suspend_req[2] = { 0u, SHENG_AWDL_OPER_MODE_SUSPENDED };
+    memcpy(buf, suspend_req, sizeof(suspend_req));
+    len = sizeof(suspend_req); val = 0;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(drv.configure_calls == 2 && drv.last_enable == 0 && drv.last_mode == 0u && drv.link_up == 0);
+    CHECK(st.oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED && st.sync_enabled == 0u && st.peer_traffic_active == 1u);
+    CHECK(drv.events.size() == 1u && drv.events[0] == SHENG_A80211_EV_AWDL_SYNC_STATE);
+
+    len = 24;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_SYNC_STATE, &val, &len, buf, sizeof(buf)) == 0);
+    uint32_t sync_st[2] = {};
+    memcpy(sync_st, buf, sizeof(sync_st));
+    CHECK(len == 24u && sync_st[0] == 1u && sync_st[1] == 0u);
+
+    uint32_t sync_en[3] = {};
+    len = sizeof(sync_en);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_SYNC_ENABLED, &val, &len, buf, sizeof(buf)) == 0);
+    memcpy(sync_en, buf, sizeof(sync_en));
+    CHECK(len == 12u && sync_en[2] == 0u);
+
+    // RESUME (OPER_MODE = 0 AUTO) restores active AWDL & MASTER state.
+    drv.events.clear();
+    uint32_t auto_req[2] = { 0u, SHENG_AWDL_OPER_MODE_AUTO };
+    memcpy(buf, auto_req, sizeof(auto_req));
+    len = sizeof(auto_req); val = 0;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(drv.configure_calls == 3 && drv.last_enable == 1 && drv.last_mode == 1u && drv.link_up == 1);
+    CHECK(st.oper_mode == SHENG_AWDL_OPER_MODE_AUTO && st.sync_enabled == 1u);
+    CHECK(drv.events.size() == 1u && drv.events[0] == SHENG_A80211_EV_AWDL_SYNC_STATE);
+
+    len = 24;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_AWDL_SYNC_STATE, &val, &len, buf, sizeof(buf)) == 0);
+    memcpy(sync_st, buf, sizeof(sync_st));
+    CHECK(len == 24u && sync_st[0] == 1u && sync_st[1] == 2u);
+  }
+
+  // 5b. Unregistering PEER_TRAFFIC (active=0) turns AWDL OFF; demand arriving while SUSPENDED
+  //     stays suppressed until RESUME (AUTO); SYNC_ENABLED (117, 12 B offset +8) respects SUSPEND.
+  {
+    memset(buf, 0, 184);
+    memcpy(buf, &ver1, 4);
+    len = 184;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.peer_traffic_active == 0u && st.sync_enabled == 0u && drv.last_enable == 0 && drv.link_up == 0);
+
+    // Suspend while OFF, then send PEER_TRAFFIC(active=1) + SYNC_ENABLED(1): must stay OFF.
+    uint32_t suspend_req[2] = { 0u, SHENG_AWDL_OPER_MODE_SUSPENDED };
+    memcpy(buf, suspend_req, sizeof(suspend_req));
+    len = sizeof(suspend_req);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == 0);
+    int cfg_before = drv.configure_calls;
+
+    memset(buf, 0, 184);
+    memcpy(buf, &ver1, 4);
+    memcpy(buf + 0x90, &active1, 4);
+    len = 184;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.peer_traffic_active == 1u && st.sync_enabled == 0u && drv.configure_calls == cfg_before && drv.link_up == 0);
+
+    uint32_t sync_set_on[3] = { 1u, 0u, 1u };
+    memcpy(buf, sync_set_on, sizeof(sync_set_on));
+    len = sizeof(sync_set_on);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SYNC_ENABLED, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(st.sync_requested == 1u && st.sync_enabled == 0u && drv.configure_calls == cfg_before && drv.link_up == 0);
+
+    // Resume (OPER_MODE = 0 AUTO) activates deferred demand.
+    uint32_t auto_req[2] = { 0u, SHENG_AWDL_OPER_MODE_AUTO };
+    memcpy(buf, auto_req, sizeof(auto_req));
+    len = sizeof(auto_req);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OPER_MODE, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(drv.last_enable == 1 && drv.link_up == 1 && st.sync_enabled == 1u);
+
+    // Explicit SET SYNC_ENABLED = 0 turns AWDL OFF.
+    uint32_t sync_set_off[3] = { 1u, 0u, 0u };
+    memcpy(buf, sync_set_off, sizeof(sync_set_off));
+    len = sizeof(sync_set_off);
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SYNC_ENABLED, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(drv.last_enable == 0 && drv.link_up == 0 && st.sync_enabled == 0u && st.sync_requested == 0u && st.peer_traffic_active == 0u);
+
+    // Re-activate via PEER_TRAFFIC(active=1) for downstream chanseq/sleep tests.
+    memset(buf, 0, 184);
+    memcpy(buf, &ver1, 4);
+    memcpy(buf + 0x90, &active1, 4);
+    len = 184;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &val, &len, buf, sizeof(buf)) == 0);
+    CHECK(drv.last_enable == 1 && drv.link_up == 1 && st.peer_traffic_active == 1u);
+  }
 
   // 6. macOS 27 400-byte SYNC_CHANSEQ (129) GET & SET round-trip.
   len = SHENG_AWDL_CHANSEQ_WIRE_BYTES;
@@ -430,6 +579,17 @@ def main():
         if run.returncode != 0:
             raise SystemExit(f"FAIL: awdl_host_test exited with {run.returncode}")
         print(run.stdout, end="")
+
+    awdl_core_src = (ROOT / "package/WifiAwdlCore.h").read_text()
+    for enum_name, enum_val in (
+        ("SHENG_AWDL_OPER_MODE_AUTO", "0u"),
+        ("SHENG_AWDL_OPER_MODE_MANUAL", "1u"),
+        ("SHENG_AWDL_OPER_MODE_SUSPENDED", "2u"),
+    ):
+        if not re.search(rf"\b{enum_name}\s*=\s*{enum_val}\b", awdl_core_src):
+            raise SystemExit(f"FAIL: WifiAwdlCore.h must define {enum_name} = {enum_val}")
+    if "mode != 0u" in awdl_core_src:
+        raise SystemExit("FAIL: WifiAwdlCore.h must not treat non-zero AWDL_OPER_MODE (2=SUSPENDED) as active")
 
     awdl_src = (ROOT / "package/WifiAwdl.cpp").read_text()
     tap_pos = awdl_src.find("bpf_tap_in(ifp, DLT_EN10MB, m, nullptr, 0);")

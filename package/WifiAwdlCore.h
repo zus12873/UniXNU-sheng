@@ -100,6 +100,15 @@ enum {
   SHENG_A80211_AWDL_VHT_CAP              = 570,
 };
 
+/* Apple80211 APPLE80211_IOC_AWDL_OPER_MODE (217) enum values verified against
+ * macOS 27.3 IO80211AWDLPeerManager::setAwdlOperatingMode (awdlOperModeDesc)
+ * and /usr/libexec/wifip2pd (suspend -> 2, resume -> 0). */
+enum {
+  SHENG_AWDL_OPER_MODE_AUTO      = 0u,
+  SHENG_AWDL_OPER_MODE_MANUAL    = 1u,
+  SHENG_AWDL_OPER_MODE_SUSPENDED = 2u,
+};
+
 /* Apple80211 event codes posted on KEV class 6 / subclass 1 for "awdl0". */
 enum {
   SHENG_A80211_EV_POWER_CHANGED    = 1,
@@ -207,6 +216,7 @@ struct sheng_awdl_ioctl_state {
   uint8_t power_on;
   uint8_t sleeping;
   uint8_t sync_enabled;
+  uint8_t sync_requested;
   uint8_t btle_state;
   uint8_t custom_chanseq;
   uint8_t custom_master_chan;
@@ -259,7 +269,8 @@ static inline void sheng_awdl_state_init(struct sheng_awdl_ioctl_state *st, cons
   st->power_on = 1u;
   st->sleeping = 0u;
   st->sync_enabled = 0u;
-  st->oper_mode = 0u;
+  st->sync_requested = 0u;
+  st->oper_mode = SHENG_AWDL_OPER_MODE_AUTO;
   st->election_id = 0u;
   st->election_metric = 60u;
   st->presence_mode = 4u;
@@ -311,7 +322,8 @@ static inline void sheng_awdl_handle_sleep(struct sheng_awdl_ioctl_state *st,
   st->sleeping = 1u;
   st->power_on = 0u;
   st->sync_enabled = 0u;
-  st->oper_mode = 0u;
+  st->sync_requested = 0u;
+  st->oper_mode = SHENG_AWDL_OPER_MODE_AUTO;
   st->peer_traffic_active = 0u;
   st->sleep_acks++;
   if (ops->sleep_quiesce) ops->sleep_quiesce(ops->ctx);
@@ -334,17 +346,30 @@ static inline void sheng_awdl_handle_wake(struct sheng_awdl_ioctl_state *st,
   }
 }
 
-static inline void sheng_awdl_activate(struct sheng_awdl_ioctl_state *st,
-                                       const struct sheng_awdl_ops *ops,
-                                       int enable, uint32_t mode) {
-  int en = (st->power_on && !st->sleeping && enable) ? 1 : 0;
-  st->sync_enabled = (uint8_t)en;
-  st->oper_mode = en ? (mode ? mode : 1u) : 0u;
-  if (ops->configure) ops->configure(ops->ctx, en, st->oper_mode, st->mac);
+static inline int sheng_awdl_want_active(const struct sheng_awdl_ioctl_state *st) {
+  return (st->power_on &&
+          !st->sleeping &&
+          st->oper_mode != SHENG_AWDL_OPER_MODE_SUSPENDED &&
+          (st->sync_requested || st->peer_traffic_active > 0u)) ? 1 : 0;
+}
+
+static inline void sheng_awdl_sync_hardware(struct sheng_awdl_ioctl_state *st,
+                                            const struct sheng_awdl_ops *ops) {
+  int want = sheng_awdl_want_active(st);
+  if ((uint8_t)want == st->sync_enabled) {
+    if (want && ops->wake_worker) ops->wake_worker(ops->ctx);
+    return;
+  }
+  st->sync_enabled = (uint8_t)want;
+  /* Ath12kWifi nw_awdl_proto_set_enabled treats driver oper_mode 0 as OFF and
+   * non-zero (NW_AWDL_OPER_MODE_AUTO = 1) as ON; keep Apple80211's wire enum
+   * (0=AUTO, 1=MANUAL, 2=SUSPENDED) separate from the driver enable flag. */
+  uint32_t drv_mode = want ? 1u : 0u;
+  if (ops->configure) ops->configure(ops->ctx, want, drv_mode, st->mac);
   if (ops->wake_worker) ops->wake_worker(ops->ctx);
-  if (ops->set_link) ops->set_link(ops->ctx, en);
+  if (ops->set_link) ops->set_link(ops->ctx, want);
   if (ops->post_event) {
-    uint32_t ev = en ? 2u : 0u;
+    uint32_t ev = want ? 2u : 0u;
     ops->post_event(ops->ctx, SHENG_A80211_EV_AWDL_SYNC_STATE, &ev, sizeof(ev));
   }
 }
@@ -439,14 +464,25 @@ static inline int sheng_awdl_handle_ioctl(struct sheng_awdl_ioctl_state *st,
       } else if (buf && len >= 4u) {
         memcpy(&mode, buf, 4);
       }
-      sheng_awdl_activate(st, ops, mode != 0u, mode);
+      if (mode > SHENG_AWDL_OPER_MODE_SUSPENDED) return err->err_inval;
+      st->oper_mode = mode;
+      sheng_awdl_sync_hardware(st, ops);
       return 0;
     }
     case SHENG_A80211_AWDL_SYNC_ENABLED: {
+      /* macOS 27 apple80211_awdl_sync_enabled is 12 bytes with enabled at +8
+       * (verified against IO80211AWDLPeerManager::setAwdlSyncEnabled and wifip2pd). */
       uint32_t en = (*req_val != 0) ? 1u : 0u;
-      if (buf && len >= 8u) memcpy(&en, buf + 4, 4);
+      if (buf && len >= 12u) memcpy(&en, buf + 8, 4);
+      else if (buf && len >= 8u) memcpy(&en, buf + 4, 4);
       else if (buf && len >= 4u) memcpy(&en, buf, 4);
-      sheng_awdl_activate(st, ops, en != 0u, st->oper_mode ? st->oper_mode : 1u);
+      if (en != 0u) {
+        st->sync_requested = 1u;
+      } else {
+        st->sync_requested = 0u;
+        st->peer_traffic_active = 0u;
+      }
+      sheng_awdl_sync_hardware(st, ops);
       return 0;
     }
     case SHENG_A80211_AWDL_SYNC_CHANSEQ: {
@@ -528,16 +564,10 @@ static inline int sheng_awdl_handle_ioctl(struct sheng_awdl_ioctl_state *st,
       }
       if (active != 0u) {
         st->peer_traffic_active++;
-        if (st->power_on && !st->sleeping) {
-          if (!st->sync_enabled || !st->oper_mode) {
-            sheng_awdl_activate(st, ops, 1, st->oper_mode ? st->oper_mode : 1u);
-          } else if (ops->wake_worker) {
-            ops->wake_worker(ops->ctx);
-          }
-        }
       } else if (st->peer_traffic_active > 0u) {
         st->peer_traffic_active--;
       }
+      sheng_awdl_sync_hardware(st, ops);
       return 0;
     }
     case SHENG_A80211_AWDL_ELECTION_ID:
@@ -640,7 +670,9 @@ static inline int sheng_awdl_handle_ioctl(struct sheng_awdl_ioctl_state *st,
     return 0;
   }
   case SHENG_A80211_STATE: {
-    uint32_t v = (st->power_on && !st->sleeping && (st->sync_enabled || hw.enabled)) ? 4u : 0u;
+    uint32_t v = (st->power_on && !st->sleeping &&
+                  st->oper_mode != SHENG_AWDL_OPER_MODE_SUSPENDED &&
+                  (st->sync_enabled || hw.enabled)) ? 4u : 0u;
     if (!buf || len == 0u) { *req_val = (int32_t)v; return 0; }
     uint32_t w[2] = { 1u, v };
     uint32_t n = len < sizeof(w) ? len : (uint32_t)sizeof(w);
@@ -780,7 +812,7 @@ static inline int sheng_awdl_handle_ioctl(struct sheng_awdl_ioctl_state *st,
     return 0;
   }
   case SHENG_A80211_AWDL_OPER_MODE: {
-    uint32_t v = hw.enabled ? hw.oper_mode : st->oper_mode;
+    uint32_t v = st->oper_mode;
     if (!buf || len == 0u) { *req_val = (int32_t)v; return 0; }
     uint32_t w[2] = { 1u, v };
     uint32_t n = len < sizeof(w) ? len : (uint32_t)sizeof(w);
@@ -789,9 +821,11 @@ static inline int sheng_awdl_handle_ioctl(struct sheng_awdl_ioctl_state *st,
     return 0;
   }
   case SHENG_A80211_AWDL_SYNC_ENABLED: {
-    uint32_t v = (hw.enabled || st->sync_enabled) ? 1u : 0u;
+    uint32_t v = (st->oper_mode != SHENG_AWDL_OPER_MODE_SUSPENDED &&
+                  (st->sync_enabled || hw.enabled)) ? 1u : 0u;
     if (!buf || len == 0u) { *req_val = (int32_t)v; return 0; }
-    uint32_t w[3] = { 1u, v, 0u };
+    /* macOS 27 apple80211_awdl_sync_enabled is 12 bytes with enabled at +8. */
+    uint32_t w[3] = { 1u, 0u, v };
     uint32_t n = len < sizeof(w) ? len : (uint32_t)sizeof(w);
     memcpy(buf, w, n);
     *req_len = n;
@@ -799,8 +833,10 @@ static inline int sheng_awdl_handle_ioctl(struct sheng_awdl_ioctl_state *st,
   }
   case SHENG_A80211_AWDL_SYNC_STATE: {
     uint32_t v = 0u;
-    if (hw.enabled) v = hw.is_master ? 2u : 1u;
-    else if (st->sync_enabled) v = 2u;
+    if (st->oper_mode != SHENG_AWDL_OPER_MODE_SUSPENDED) {
+      if (st->sync_enabled) v = (hw.enabled && !hw.is_master) ? 1u : 2u;
+      else if (hw.enabled) v = hw.is_master ? 2u : 1u;
+    }
     if (!buf || len == 0u) { *req_val = (int32_t)v; return 0; }
     uint32_t w[6] = { 1u, v, 0u, 0u, 0u, 0u };
     uint32_t n = len < sizeof(w) ? len : (uint32_t)sizeof(w);
