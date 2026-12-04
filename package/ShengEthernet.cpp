@@ -370,12 +370,14 @@ bool ShengEthernet::start(IOService *provider)
     }
     OSDictionary *media = OSDictionary::withCapacity(1);
     // An IEEE 802.11 medium, as the interface's SIOCGIFMEDIA answer (the family answers from this dictionary).
+    // Calling setSelectedMedium() populates IOSelectedMedium so SIOCGIFMEDIA returns ifm_current = IFM_IEEE80211
+    // (0x80) even while the link is inactive (required by macOS 27 wifip2pd interface discovery).
     IONetworkMedium *auto1g = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), 1000ULL * 1000 * 1000);
     bool ok = media && auto1g && IONetworkMedium::addMedium(media, auto1g) && publishMediumDictionary(media);
     medium = ok ? IONetworkMedium::getMediumWithType(getMediumDictionary(), auto1g->getType()) : nullptr;
     OSSafeReleaseNULL(auto1g);
     OSSafeReleaseNULL(media);
-    if (!ok || !medium) return false;
+    if (!ok || !medium || !setSelectedMedium(medium)) return false;
     setProperty("IOBuiltin", true);
     setProperty("IOClassNameOverride", "IO80211Controller");
     if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false)) return false;

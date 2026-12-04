@@ -351,6 +351,8 @@ def main():
         raise SystemExit('FAIL: ShengEthernet.cpp must not set IO80211InterfaceRole on awdl0')
     if "!isAwdl && gAwdlEnabled" not in eth_src:
         raise SystemExit("FAIL: ShengEthernet.cpp must gate en0 AWDL caps/VIF hooks strictly on gAwdlEnabled (awdl=1)")
+    if "setSelectedMedium(medium)" not in eth_src:
+        raise SystemExit("FAIL: ShengEthernet.cpp must call setSelectedMedium(medium) so SIOCGIFMEDIA reports IFM_IEEE80211")
     if re.search(r"\bvirtual\b", eth_src):
         raise SystemExit("FAIL: ShengEthernet.cpp must not declare new virtual methods (vtable ABI lock)")
     print("PASS: WifiAwdl.cpp & ShengEthernet.cpp static invariants check")
