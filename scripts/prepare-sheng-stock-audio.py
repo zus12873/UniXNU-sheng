@@ -67,31 +67,42 @@ def generate(manifest, output):
     require(len(plan['open']) <= 16384 and sum(map(len, plan['calibration'])) <= 16384, 'APM scratch capacity')
     lines, cache = [preamble], {}
 
+    ro_const = '__attribute__((section("__DATA_CONST,__const"))) '
+
     def blob(data):
         digest = sha(data)
         if digest not in cache:
             symbol = 'stock_bytes_' + str(len(cache))
             cache[digest] = symbol
-            lines.append('static const uint8_t ' + symbol + '[] __attribute__((section("__DATA_CONST,__const"))) = {\n' +
+            lines.append('static const uint8_t ' + symbol + '[] ' + ro_const + '= {\n' +
                          '\n'.join(','.join(str(x) for x in data[i:i+32]) + ',' for i in range(0, len(data), 32)) + '\n};\n')
         return cache[digest]
 
+    str_cache = {}
+
+    def cstr(text):
+        if text not in str_cache:
+            symbol = 'stock_str_' + str(len(str_cache))
+            str_cache[text] = symbol
+            lines.append(f'static const char {symbol}[] {ro_const}= {json.dumps(text)};\n')
+        return str_cache[text]
+
     graph, cal, enable = (blob(data) for data in (plan['open'], b''.join(plan['calibration']), plan['enable']))
     segments = [f'{{{s["register"]}u,{len(s["data"])}u,{blob(s["data"])}}}' for s in fw['segments']]
-    lines.append('static const Cs35FirmwareSegment stock_firmware[] = {' + ','.join(segments) + '};\n')
+    lines.append(f'static const Cs35FirmwareSegment stock_firmware[] {ro_const}= {{' + ','.join(segments) + '};\n')
     for name in AMPS:
         records = [f'{{{c["kind"]}u,{c["offset"]}u,{c["algorithm"]}u,{c["version"]}u,{len(c["data"])}u,{blob(c["data"])}}}'
                    for c in co[name]]
-        lines.append('static const Cs35Coefficient stock_' + name + '[] = {' + ','.join(records) + '};\n')
-    records = ['{%du,%du,%du,%du,%s}' % (c['algorithm'], c['kind'], c['words'], c['bytes'], json.dumps(c['name']))
+        lines.append(f'static const Cs35Coefficient stock_{name}[] {ro_const}= {{' + ','.join(records) + '};\n')
+    records = ['{%du,%du,%du,%du,%s}' % (c['algorithm'], c['kind'], c['words'], c['bytes'], cstr(c['name']))
                for c in fw['controls']]
-    lines.append('static const Cs35Control stock_controls[] = {' + ','.join(records) + '};\n')
-    lines.append('static const uint32_t stock_subgraphs[] = {' + ','.join(str(s) + 'u' for s in plan['order']) + '};\n')
+    lines.append(f'static const Cs35Control stock_controls[] {ro_const}= {{' + ','.join(records) + '};\n')
+    lines.append(f'static const uint32_t stock_subgraphs[] {ro_const}= {{' + ','.join(str(s) + 'u' for s in plan['order']) + '};\n')
     amps = [f'{{stock_{a["name"]},{len(co[a["name"]])}u,{a["rx1"]}u,{a["rx2"]}u,{a["gain"]}u,' +
             '{' + ','.join(str(v)+'u' for v in a['tx_sources']) + '},{' +
             ','.join(str(v)+'u' for v in a['tx_slots']) + '},' +
             f'{a["tx_mask"]}u,{a["noise_gate"]}u,{a["dre"]}u}}' for a in transport['amps']]
-    lines.append('const ShengStockAudio native_stock_audio = {1, ' +
+    lines.append(f'const ShengStockAudio native_stock_audio {ro_const}= {{1, ' +
                  f'{{{graph},{len(plan["open"])}u}},{{{cal},{sum(map(len, plan["calibration"]))}u}},{{{enable},{len(plan["enable"])}u}},' +
                  f'stock_subgraphs,{len(plan["order"])}u,{plan["dap_iid"]}u,0x4001u,0x4003u,0x4004u,' +
                  f'stock_firmware,{len(segments)}u,stock_controls,{len(records)}u,' + '{' + ','.join(amps) + '}};\n')
