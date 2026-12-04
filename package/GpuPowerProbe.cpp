@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "BootLatencyTrace.h"
 #include "GpuDcvsPolicy.h"
+#include "ShengPowerPolicy.h"
 #include "ShengScm.h"
 // Default-off, staged read-only observation of the Adreno power and clock state. `gpu-power=<n>`:
 //   1  read GCC GPU branches, GPUCC gdscr/branches, GPU SMMU global space 0 and RBBM_STATUS, each only when the previous stage
@@ -52,6 +53,7 @@
 // until a boot has shown it.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <kern/thread.h>
@@ -1900,11 +1902,15 @@ extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_i
 extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
 void sheng_gpu_note_display_wait(void);
 }
 uint64_t gDcvsLastDisplayWait = 0, gDcvsPendingDisplayWait = 0;
 uint32_t gDcvsArmed = 0;
 bool gDcvsDisplayWake = true;
+IOLock *gGpuHfiLock = nullptr;
+volatile uint32_t gGpuHfiReady = 0;
 extern "C" void sheng_gpu_note_display_wait(void) {
     const uint64_t now = mach_absolute_time();
     __atomic_store_n(&gDcvsLastDisplayWait, now, __ATOMIC_RELAXED);
@@ -1958,9 +1964,27 @@ bool gpuVote(unsigned level) {
     const uint32_t vote[3] = {1, level, bw};
     uint32_t out[16], error = 0;
     size_t count = 0;
-    if (AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error) || error) return false;
-    native_gpu_perf_vote[0] = level; native_gpu_perf_vote[1] = bw;
-    return true;
+    if (gGpuHfiLock) IOLockLock(gGpuHfiLock);
+    const bool ok = !(AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error) || error);
+    if (ok) {
+        native_gpu_perf_vote[0] = level;
+        native_gpu_perf_vote[1] = bw;
+    }
+    if (gGpuHfiLock) IOLockUnlock(gGpuHfiLock);
+    return ok;
+}
+extern "C" void sheng_gpu_sleep_quiesce(void) {
+    if (!__atomic_load_n(&gGpuHfiReady, __ATOMIC_ACQUIRE)) return;
+    if (native_gpu_perf_vote[0] != 1u) {
+        if (gpuVote(1u)) {
+            native_gpu_dcvs[1] = 1u;
+            native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;
+        } else {
+            native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
+        }
+    }
+    if (__atomic_load_n(&gDcvsArmed, __ATOMIC_SEQ_CST))
+        thread_wakeup(event_t(&gDcvsArmed));
 }
 void gpuPerfTick(uint64_t busyTicks) {
  static NativeGpuPerfCounters counters;static bool configured=false;
@@ -1996,15 +2020,15 @@ void gpuPerfTick(uint64_t busyTicks) {
 }
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
-    const ShengGpuDcvsConfig cfg = sheng_gpu_dcvs_make_config(
+    const ShengGpuDcvsConfig baseCfg = sheng_gpu_dcvs_make_config(
         bootArg("gpu-dcvs-min", 3),
         bootArg("gpu-dcvs-active-min", 6),
         bootArg("gpu-dcvs-idle-ms", 400),
         bootArg("gpu-dcvs-display-wake", 1) != 0,
         bootArg("gpu-dcvs-max-c", 95),
         bootArg("gpu-dcvs-hyst-c", 5));
+    ShengGpuDcvsConfig cfg = baseCfg;
     gDcvsDisplayWake = cfg.display_wake;
-    const unsigned floor = cfg.floor;
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x23b0e), 0xff000000u);
     uint32_t sel = 0;
     io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f841), &sel);
@@ -2041,13 +2065,20 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned sleepMs = 16;
     for (;;) {
         if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
-            wasSleeping = true;
+            if (!wasSleeping) {
+                sheng_gpu_sleep_quiesce();
+                cur = native_gpu_perf_vote[0] ? native_gpu_perf_vote[0] : 1u;
+                wasSleeping = true;
+            }
             eligible = false;
             IOSleep(50);
             continue;
         }
         if (wasSleeping) {
             wasSleeping = false;
+            cur = native_gpu_perf_vote[0] ? native_gpu_perf_vote[0] : 1u;
+            native_gpu_dcvs[1] = cur;
+            dcvsState.down = 0;
             lastBusy = gpuBusyTicks();
             lastT = mach_absolute_time();
             idleSince = lastT;
@@ -2056,6 +2087,8 @@ void gpuDcvsThread(void *, wait_result_t) {
         }
         (void)waitForGpuDemand(eligible, sleepMs, lastT);
         (void)__atomic_exchange_n(&gDcvsPendingDisplayWait, uint64_t(0), __ATOMIC_ACQ_REL);
+        if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE))
+            continue;
         const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
         if(tracePerf && !(++perfTick&1))gpuPerfTick(busy);
         uint64_t ns = 0;
@@ -2092,16 +2125,29 @@ void gpuDcvsThread(void *, wait_result_t) {
         uint64_t peak = 0;
         for (unsigned i = 0; i < keep; ++i) if (kept[i] > peak) peak = kept[i];
         runNs = busyNs * 100 >= ns * 95 ? runNs + ns : 0;
+        const uint32_t powerMode = sheng_power_read_mode();
+        const bool panelOff = &native_legacy_panel_off &&
+            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0;
+        const uint32_t thermLevel = &sheng_thermal_pressure_level
+            ? __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE) : 0u;
+        cfg = sheng_gpu_dcvs_effective_config(&baseCfg, powerMode, panelOff, thermLevel);
+        gDcvsDisplayWake = cfg.display_wake;
         if (active) {
             idleSince = t;
             if (idle) {
-                idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
+                idle = false;
+                if (cfg.allow_boost) {
+                    wakeEnd = t + wakeAbs;
+                    native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
+                }
             }
         }
         if (boostAbs && &native_hid_input_events && native_hid_input_events[6] != touches) {
             touches = native_hid_input_events[6];
-            if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
-            touchEnd = t + boostAbs;
+            if (cfg.allow_boost) {
+                if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
+                touchEnd = t + boostAbs;
+            }
         }
         uint64_t quietNs = 0;
         if (!spanActive && t >= idleSince) absolutetime_to_nanoseconds(t - idleSince, &quietNs);
@@ -2140,14 +2186,14 @@ void gpuDcvsThread(void *, wait_result_t) {
             dcvsState.down = 0;
         }
         eligible = sheng_gpu_dcvs_eligible(&cfg, dcvsState.cooling, gpuMc, cur);
-        if (tracePerf || cur != floor || active || ringPending || t < touchEnd || t < wakeEnd ||
+        if (tracePerf || cur != cfg.floor || active || ringPending || (cfg.allow_boost && (t < touchEnd || t < wakeEnd)) ||
             (sleepMs > 16 && busyNs >= 160000ull)) {
             floorIdleSince = t;
-            sleepMs = 16;
+            sleepMs = sheng_gpu_dcvs_poll_ms(panelOff, false, tracePerf);
         } else {
             uint64_t floorQuietNs = 0;
             absolutetime_to_nanoseconds(t - floorIdleSince, &floorQuietNs);
-            sleepMs = floorQuietNs >= 500000000ull ? 100 : 16;
+            sleepMs = sheng_gpu_dcvs_poll_ms(panelOff, floorQuietNs >= 500000000ull, tracePerf);
         }
         if (winNs >= 10000000000ull) {
             native_gpu_dcvs[4] = (uint32_t)(winBusy * 100 / winNs);
@@ -2177,6 +2223,10 @@ void heartbeat() {
     // tells a live kernel from a hung one and shows whether the GPU stays idle.
     char row[64];
     for (unsigned t = 0;; t += 2) {
+        if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
+            IOSleep(200);
+            continue;
+        }
         uint32_t info = 0;
         gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kG2hInfo, &info);
         if (gxOn() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR)) {
@@ -2256,6 +2306,10 @@ void gpuOn() {
     size_t count = 0;
     g[0] = AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error);
     g[1] = error;
+    if (!g[0] && !error) {
+        if (!gGpuHfiLock) gGpuHfiLock = IOLockAlloc();
+        __atomic_store_n(&gGpuHfiReady, 1u, __ATOMIC_RELEASE);
+    }
     native_gpu_power_stage = 0x82;
     if (!g[0]) {
         // hw_init: a6xx_gmu_set_oob(GMU_OOB_GPU_SET), non-legacy bits: request 30, ack 31, 10 ms at 100 us.

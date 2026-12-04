@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host test for the gated GPU power observation sequence (kits/sheng/GpuPowerBoard.h) over a software register peer.
+"""Host test for the gated GPU power observation sequence (GpuPowerBoard.h) and GPU sleep/DCVS invariants.
 
 Run without the cross-compiler on PATH. A model test; nothing here touches hardware.
 """
@@ -8,8 +8,34 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = ROOT / 'kits/sheng' if (ROOT / 'kits/sheng').is_dir() else ROOT / 'package'
+
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'gpb'
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-fsanitize=address,undefined',
-                    '-I', str(ROOT / 'kits/sheng'), str(ROOT / 'kits/sheng/GpuPowerBoardTests.c'), '-o', str(exe)], check=True)
+                    '-I', str(PACKAGE), str(PACKAGE / 'GpuPowerBoardTests.c'), '-o', str(exe)], check=True)
     print(subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip())
+
+# Verify GpuPowerProbe.cpp exports sleep quiesce, gates heartbeat MMIO during sleep, and computes runtime DCVS config.
+probe = (PACKAGE / 'GpuPowerProbe.cpp').read_text()
+required = [
+    'extern "C" void sheng_gpu_sleep_quiesce(void)',
+    'gpuVote(1u)',
+    'sheng_gpu_dcvs_effective_config(&baseCfg, powerMode, panelOff, thermLevel)',
+    'sheng_gpu_dcvs_poll_ms(',
+    'sheng_power_read_mode()',
+    'native_legacy_panel_off',
+    'sheng_thermal_pressure_level',
+]
+for needle in required:
+    if needle not in probe:
+        raise SystemExit(f'FAIL: GpuPowerProbe.cpp missing {needle!r}')
+
+hb_start = probe.index('void heartbeat() {')
+hb_mmio = probe.index('gColdDevice.io.read32', hb_start)
+hb_sleep = probe.index('sheng_system_sleeping', hb_start)
+if not (hb_start < hb_sleep < hb_mmio):
+    raise SystemExit('FAIL: heartbeat() must gate on sheng_system_sleeping before any GMU/GPU MMIO')
+
+print('PASS: GpuPowerProbe sleep quiesce, heartbeat MMIO gating, and runtime DCVS wiring')
+

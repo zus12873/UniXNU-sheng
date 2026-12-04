@@ -233,4 +233,13 @@ typedef struct {
     uint32_t lmh_pending[3];/* 0 clear, 1 pending, 2 GIC distributor unmapped/unknown */
 } ShengThermalBoostSnapshot;
 
+/* Effective TSENS sampling period in milliseconds: 0 while the system is sleeping (pause all TSENS MMIO),
+ * at least 1000 ms while the display panel is off, otherwise the configured base period. */
+static inline uint32_t thermal_sampler_period_ms(uint32_t base_ms, uint32_t sleeping, uint32_t panel_off)
+{
+    if (sleeping) return 0u;
+    if (panel_off) return base_ms < 1000u ? 1000u : base_ms;
+    return base_ms;
+}
+
 #endif

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -31,6 +32,7 @@ static std::array<uint32_t, 9> gBootArgs{};
 static std::mutex gSleepMutex;
 static std::condition_variable gSleepCv;
 static std::vector<std::array<uint32_t, 8>> gBusySchedule;
+static std::function<void(size_t)> gOnSleepStep;
 static size_t gSleepCalls, gSleepPermits;
 static bool gSleepGated, gSleepWaiting;
 
@@ -81,6 +83,10 @@ volatile uint32_t native_thermal_over[3];
 volatile int32_t native_thermal_now[8];
 volatile uint32_t native_thermal_lmh[3][8];
 volatile uint32_t sheng_system_sleeping;
+volatile uint32_t native_legacy_panel_off;
+volatile uint32_t sheng_thermal_pressure_level;
+volatile uint32_t sheng_power_mode;
+volatile uint32_t sheng_sched_low_power;
 static bool hostSharedHeld;
 bool sm8550_apps_smmu_lock(void) { if (hostSharedHeld) return false; hostSharedHeld = true; return true; }
 void sm8550_apps_smmu_unlock(void) { hostSharedHeld = false; }
@@ -186,6 +192,7 @@ extern "C" void IOSleep(unsigned ms) {
     gAbsTime.fetch_add(rawForNs(dtNs), std::memory_order_relaxed);
     for (unsigned c = 0; c < 8; ++c)
         gIdle[c].fetch_add(rawForNs(dtNs) * (1000 - busy[c]) / 1000, std::memory_order_relaxed);
+    if (gOnSleepStep) gOnSleepStep(step);
 }
 
 static uint32_t lutRow(unsigned l, unsigned cores = 2, unsigned source = 1) {
@@ -291,6 +298,7 @@ static void cleanup() {
     for (IOMemoryMap *map : gMaps) delete map;
     gMaps.clear();
     if (gLock) { delete gLock; gLock = nullptr; }
+    if (gMemBcmLock) { delete gMemBcmLock; gMemBcmLock = nullptr; }
     for (unsigned i = 0; i < 4; ++i) { std::free(gWindows[i]); gWindows[i] = nullptr; }
 }
 static void checkNoMmioRead() {
@@ -836,6 +844,340 @@ static int memBcmCompletionTest() {
     return 0;
 }
 
+static void initSm8550Windows() {
+    initWindows();
+    // Domain 0 (A510/E): 300, 768, 1209.6, 1612.8, 2016 MHz (nonTurboMax >= 1500 MHz -> gEFloorKHz=768 MHz applies).
+    const unsigned d0L[] = {0, 40, 63, 84, 105};
+    for (unsigned i = 0; i < 5; ++i) gWindows[0][0x100 / 4 + i] = lutRow(d0L[i], 2, i ? 1 : 0);
+    gWindows[0][0x100 / 4 + 5] = lutRow(105, 2, 1);
+    gWindows[0][0x20 / 4] = 105;
+
+    // Domain 1 (Gold): 300, 768, 1209.6, 1574.4, 1804.8, 2400, 2803.2 MHz + turbo 3014.4 MHz.
+    const unsigned d1L[] = {0, 40, 63, 82, 94, 125, 146};
+    for (unsigned i = 0; i < 7; ++i) gWindows[1][0x100 / 4 + i] = lutRow(d1L[i], 2, i ? 1 : 0);
+    gWindows[1][0x100 / 4 + 7] = lutRow(157, 1, 1);
+    gWindows[1][0x100 / 4 + 8] = lutRow(157, 2, 1);
+    gWindows[1][0x20 / 4] = 146;
+
+    // Domain 2 (X3 Prime): 300, 768, 1209.6, 1574.4, 1785.6, 2400, 2995.2 MHz + turbo 3187.2 MHz.
+    const unsigned d2L[] = {0, 40, 63, 82, 93, 125, 156};
+    for (unsigned i = 0; i < 7; ++i) gWindows[2][0x100 / 4 + i] = lutRow(d2L[i], 2, i ? 1 : 0);
+    gWindows[2][0x100 / 4 + 7] = lutRow(166, 1, 1);
+    gWindows[2][0x100 / 4 + 8] = lutRow(166, 2, 1);
+    gWindows[2][0x20 / 4] = 156;
+
+    // L3: 300, 691.2, 1075.2, 1459.2, 1708.8 MHz.
+    const unsigned l3L[] = {0, 36, 56, 76, 89};
+    for (unsigned i = 0; i < 5; ++i) gWindows[3][0x100 / 4 + i] = lutRow(l3L[i], 2, i ? 1 : 0);
+    gWindows[3][0x100 / 4 + 5] = lutRow(89, 2, 1);
+}
+
+static void setupFakeMemBcm(std::vector<uint32_t> &rsc) {
+    rsc.assign(kRscSize / 4, 0);
+    rsc[0] = 3u << 16;
+    gMemBcm = {};
+    gMemBcm.rscVa = reinterpret_cast<uintptr_t>(rsc.data());
+    gMemBcm.layout = qcom_rsc_layout(rsc[0]);
+    gMemBcm.sh0 = {0x10000u, 4200000u, 8, 0, true};
+    gMemBcm.mc0 = {0x20000u, 4200000u, 8, 1, true};
+    gMemBcm.acv = {0x30000u, 0u, 0, 2, true};
+    gMemBcm.ready = true;
+    const uint32_t tcsBase = kRscTcsOffset + gMemBcm.layout.tcs_stride * kRscSharedTcs;
+    rsc[(tcsBase + gMemBcm.layout.status) / 4] = 1u;
+    for (unsigned c = 0; c < 3; ++c)
+        rsc[(tcsBase + c * gMemBcm.layout.cmd_stride + gMemBcm.layout.cmd_data + 4u) / 4] = 1u << 16;
+}
+
+static int powerPolicyLpmTest() {
+    initSm8550Windows();
+    // Pure policy helper checks across all combinations.
+    const auto pAuto = sheng_cpufreq_compute_policy(SHENG_PM_AUTO, 0, 0, 70, 80, 85);
+    CHECK(pAuto.allow_turbo == 1 && pAuto.hid_boost_mode == SHENG_CPUFREQ_HID_FULL && pAuto.allow_framing == 1);
+    CHECK(pAuto.frame_pct[0] == 70 && pAuto.frame_pct[1] == 80 && pAuto.frame_pct[2] == 85);
+    CHECK(pAuto.l3_mode == SHENG_CPUFREQ_L3_MAX && pAuto.mem_bcm_max_tier == 2 && pAuto.sched_low_power == 0);
+    CHECK(pAuto.poll_active_ms == 8 && pAuto.poll_idle_ms == 16);
+
+    const auto pLpm = sheng_cpufreq_compute_policy(SHENG_PM_LOW_POWER, 0, 0, 70, 80, 85);
+    CHECK(pLpm.allow_turbo == 0 && pLpm.hid_boost_mode == SHENG_CPUFREQ_HID_GENTLE && pLpm.allow_framing == 1);
+    CHECK(pLpm.max_khz[0] == 0 && pLpm.max_khz[1] == 1600000 && pLpm.max_khz[2] == 1800000);
+    CHECK(pLpm.frame_pct[0] == 50 && pLpm.frame_pct[1] == 55 && pLpm.frame_pct[2] == 60);
+    CHECK(pLpm.l3_mode == SHENG_CPUFREQ_L3_ADAPTIVE && pLpm.mem_bcm_max_tier == 1 && pLpm.sched_low_power == 1);
+
+    const auto pHigh = sheng_cpufreq_compute_policy(SHENG_PM_HIGH_POWER, 0, 0, 70, 80, 85);
+    CHECK(pHigh.allow_turbo == 1 && pHigh.mem_bcm_max_tier == 2 && pHigh.l3_mode == SHENG_CPUFREQ_L3_MAX && pHigh.sched_low_power == 0);
+
+    // Runtime governor test with Auto -> LowPower -> HighPower transitions.
+    configure(4, 0, 0, 1, 85, 78);
+    std::memset((void *)native_thermal_over, 0, sizeof native_thermal_over);
+    std::memset((void *)native_thermal_lmh, 0, sizeof native_thermal_lmh);
+    native_thermal_info[0] = 2;
+    native_thermal_info[1] = 1;
+    for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = 55000;
+    sheng_power_mode = SHENG_PM_AUTO;
+    native_legacy_panel_off = 0;
+    sheng_thermal_pressure_level = 0;
+    sheng_sched_low_power = 0;
+    sheng_cpufreq_probe();
+    std::vector<uint32_t> rsc;
+    setupFakeMemBcm(rsc);
+
+    auto runSteps = [&](std::vector<std::array<uint32_t, 8>> sched) {
+        gBusySchedule = std::move(sched);
+        gSleepCalls = 0;
+        try { governorThread(nullptr, 0); CHECK(false); }
+        catch (const StopSampler &) {}
+        return snapshot();
+    };
+
+    // 1. Auto mode at 95% busy: turbo enabled on X3 (3187.2 MHz), d1 at 2803.2 MHz, L3 max (1708.8 MHz), MemBCM Tier 2 + ACV=8.
+    std::string text = runSteps({{950, 950, 950, 950, 950, 950, 950, 950}});
+    CHECK(sheng_sched_low_power == 0);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 3014400);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200 && field(lineFor(text, "d2 "), "boost_active") == 1);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
+    CHECK(gMemBcm.tier == 2 && gMemBcm.acvVote == 8);
+
+    // 2. Switch to Balanced Low Power (mode=1) under 95% load:
+    //    Turbo off, d1 <= 1600 MHz (1574.4 MHz), d2 <= 1800 MHz (1785.6 MHz), L3 < max, MemBCM <= Tier 1 (ACV=0), sched_low_power=1.
+    sheng_power_mode = SHENG_PM_LOW_POWER;
+    text = runSteps({{950, 950, 950, 950, 950, 950, 950, 950}});
+    CHECK(sheng_sched_low_power == 1);
+    CHECK(field(lineFor(text, "version="), "power_mode") == 1);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 1574400 && field(lineFor(text, "d1 "), "boost_active") == 0);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 1785600 && field(lineFor(text, "d2 "), "boost_active") == 0);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") < 1708800);
+    CHECK(gMemBcm.tier == 1 && gMemBcm.acvVote == 0);
+
+    // 3. Idle in Low Power -> touch HID event mid-flight: gentle boost lifts P domains from 300 MHz to ~60% of effMax (<= 1209.6 MHz),
+    //    NOT full effMax (1574.4/1785.6 MHz) or nonTurboMax (2803.2/2995.2 MHz), while d0 strictly respects gEFloorKHz (768 MHz)
+    //    and L3 drops all the way down to min (300 MHz).
+    uint32_t idleD0 = 0, idleD1 = 0, idleD2 = 0, idleL3 = 0;
+    uint32_t touchD1 = 0, touchD2 = 0, touchBoostFlag = 0;
+    gBusySchedule.assign(26, {0, 0, 0, 0, 0, 0, 0, 0});
+    gSleepCalls = 0;
+    gOnSleepStep = [&](size_t step) {
+        if (step == 20) {
+            idleD0 = gDomain[0].votedKHz;
+            idleD1 = gDomain[1].votedKHz;
+            idleD2 = gDomain[2].votedKHz;
+            idleL3 = gL3.votedKHz;
+            native_hid_input_events[6] = native_hid_input_events[6] + 1;
+        } else if (step == 22) {
+            touchD1 = gDomain[1].votedKHz;
+            touchD2 = gDomain[2].votedKHz;
+            touchBoostFlag = gSnapshot.flags & 1u;
+        }
+    };
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    gOnSleepStep = nullptr;
+    CHECK(idleD0 == 768000 && idleD1 == 300000 && idleD2 == 300000 && idleL3 == 300000);
+    CHECK(touchBoostFlag == 1u);
+    CHECK(touchD1 == 1209600 && touchD1 < 1574400);
+    CHECK(touchD2 == 1209600 && touchD2 < 1785600);
+
+    // 4. Switch to High Power (mode=2): restores full turbo, L3 max, MemBCM Tier 2 + ACV=8, sched_low_power=0.
+    sheng_power_mode = SHENG_PM_HIGH_POWER;
+    text = runSteps({{950, 950, 950, 950, 950, 950, 950, 950}});
+    CHECK(sheng_sched_low_power == 0);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200 && field(lineFor(text, "d2 "), "boost_active") == 1);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
+    CHECK(gMemBcm.tier == 2 && gMemBcm.acvVote == 8);
+
+    gMemBcm = {};
+    cleanup();
+    return 0;
+}
+
+static int panelOffPolicyTest() {
+    initSm8550Windows();
+    configure(4, 0, 0, 1, 85, 78);
+    native_thermal_info[0] = 2;
+    native_thermal_info[1] = 1;
+    for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = 50000;
+    sheng_power_mode = SHENG_PM_AUTO;
+    native_legacy_panel_off = 1;
+    sheng_thermal_pressure_level = 0;
+    sheng_cpufreq_probe();
+    std::vector<uint32_t> rsc;
+    setupFakeMemBcm(rsc);
+
+    // Touch events and GPU submits injected mid-flight while panel is off must NOT trigger HID boost, framing, or Tier 2 MemBCM.
+    gBusySchedule.assign(8, {0, 0, 0, 0, 0, 0, 0, 0});
+    gSleepCalls = 0;
+    gOnSleepStep = [&](size_t step) {
+        if (step == 1 || step == 2) {
+            native_hid_input_events[6] = native_hid_input_events[6] + 1;
+            native_adreno_method_stats[5][0] = native_adreno_method_stats[5][0] + 1;
+        }
+    };
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    gOnSleepStep = nullptr;
+    std::string text = snapshot();
+    CHECK(field(lineFor(text, "version="), "panel_off") == 1);
+    CHECK(field(lineFor(text, "version="), "touch_boost") == 0);
+    CHECK(field(lineFor(text, "version="), "frame_floor") == 0);
+    // Governor poll relaxes to 50 ms idle while panel is off.
+    CHECK(wideField(lineFor(text, "version="), "interval_ns") == nsForRaw(rawForNs(50000000ull)));
+    // P domains drop all the way to 300 MHz (no 50% quiet floor), d0 keeps 768 MHz floor, L3 drops to 300 MHz.
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 300000);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 300000);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 300000);
+
+    // High load with panel off: turbo off, MemBCM capped at Tier 1 (ACV=0).
+    gBusySchedule = {{950, 950, 950, 950, 950, 950, 950, 950}};
+    gSleepCalls = 0;
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    text = snapshot();
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
+    CHECK(gMemBcm.tier <= 1 && gMemBcm.acvVote == 0);
+
+    // Panel turns back on -> normal 16 ms idle poll resumes.
+    native_legacy_panel_off = 0;
+    gBusySchedule = {{0, 0, 0, 0, 0, 0, 0, 0}};
+    gSleepCalls = 0;
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    text = snapshot();
+    CHECK(field(lineFor(text, "version="), "panel_off") == 0);
+    CHECK(wideField(lineFor(text, "version="), "interval_ns") == nsForRaw(rawForNs(16000000ull)));
+
+    gMemBcm = {};
+    cleanup();
+    return 0;
+}
+
+static int thermalDeratingTest() {
+    initSm8550Windows();
+    configure(4, 0, 0, 1, 85, 78);
+    native_thermal_info[0] = 2;
+    native_thermal_info[1] = 1;
+    for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = 55000;
+    sheng_power_mode = SHENG_PM_AUTO;
+    native_legacy_panel_off = 0;
+    sheng_thermal_pressure_level = 0;
+    sheng_cpufreq_probe();
+    std::vector<uint32_t> rsc;
+    setupFakeMemBcm(rsc);
+
+    auto runFull = [&]() {
+        gBusySchedule = {{950, 950, 950, 950, 950, 950, 950, 950}};
+        gSleepCalls = 0;
+        try { governorThread(nullptr, 0); CHECK(false); }
+        catch (const StopSampler &) {}
+        return snapshot();
+    };
+
+    // Nominal (0): full turbo & Tier 2.
+    std::string text = runFull();
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200 && gMemBcm.tier == 2);
+
+    // Moderate (1): 85% of nonTurboMax (d2 <= 2545.9 -> 2400 MHz), turbo off, MemBCM <= Tier 1.
+    sheng_thermal_pressure_level = 1;
+    text = runFull();
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2400000 && field(lineFor(text, "d2 "), "boost_active") == 0);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") <= 2400000 && gMemBcm.tier == 1 && gMemBcm.acvVote == 0);
+
+    // Heavy (2): 70% of nonTurboMax (d2 <= 2096.6 -> 1785.6 MHz, d1 <= 1962.2 -> 1804.8 MHz), MemBCM <= Tier 1.
+    sheng_thermal_pressure_level = 2;
+    text = runFull();
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 1785600);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 1804800);
+    CHECK(gMemBcm.tier == 1 && gMemBcm.acvVote == 0);
+
+    // Trapping (3): 55% of nonTurboMax (d2 <= 1647.3 -> 1574.4 MHz), L3 min (300 MHz), MemBCM Tier 0, d0 >= 768 MHz.
+    sheng_thermal_pressure_level = 3;
+    text = runFull();
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 1574400);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") >= 768000);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 300000);
+    CHECK(gMemBcm.tier == 0 && gMemBcm.acvVote == 0);
+
+    // Sleeping (4): 40% of nonTurboMax (d2 <= 1198 -> 768 MHz), d0 still respects 768 MHz floor!
+    sheng_thermal_pressure_level = 4;
+    text = runFull();
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") <= 1209600);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 300000);
+    CHECK(gMemBcm.tier == 0);
+
+    gMemBcm = {};
+    cleanup();
+    return 0;
+}
+
+static int sleepQuiesceTest() {
+    initSm8550Windows();
+    configure(4, 0, 0, 1, 85, 78);
+    native_thermal_info[0] = 2;
+    native_thermal_info[1] = 1;
+    for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = 50000;
+    sheng_power_mode = SHENG_PM_AUTO;
+    native_legacy_panel_off = 0;
+    sheng_thermal_pressure_level = 0;
+    sheng_system_sleeping = 0;
+    sheng_cpufreq_probe();
+    std::vector<uint32_t> rsc;
+    setupFakeMemBcm(rsc);
+
+    // Ramp everything to peak first.
+    gBusySchedule = {{950, 950, 950, 950, 950, 950, 950, 950}};
+    gSleepCalls = 0;
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    CHECK(gDomain[2].votedKHz == 3187200 && gL3.votedKHz == 1708800 && gMemBcm.tier == 2 && gMemBcm.acvVote == 8);
+
+    // 1. Direct synchronous call from ShengSleep on WillSleep: drops d0 to E-floor (768 MHz), d1/d2 to 300 MHz, L3 to 300 MHz, MemBCM Tier 0.
+    sheng_cpufreq_sleep_quiesce();
+    CHECK(gDomain[0].votedKHz == 768000);
+    CHECK(gDomain[1].votedKHz == 300000);
+    CHECK(gDomain[2].votedKHz == 300000);
+    CHECK(gL3.votedKHz == 300000);
+    CHECK(gMemBcm.tier == 0 && gMemBcm.mc0Vote == 0 && gMemBcm.sh0Vote == 0 && gMemBcm.acvVote == 0);
+    CHECK(!gMemBcm.inFlight && !hostSharedHeld);
+
+    // 2. Delayed in-flight MemBCM reclaim during sheng_cpufreq_sleep_quiesce():
+    //    leave a Tier-2 request in-flight, complete hardware on sleep retry, verify AppsSmmuLock released and Tier drops to 0.
+    const uint32_t tcsBase = kRscTcsOffset + gMemBcm.layout.tcs_stride * kRscSharedTcs;
+    const uint32_t statusIdx = (tcsBase + gMemBcm.layout.status) / 4;
+    rsc[statusIdx] = 0u;
+    gBusySchedule.assign(20, {0, 0, 0, 0, 0, 0, 0, 0});
+    gSleepCalls = 0;
+    CHECK(!applyMemBcmTier(2));
+    CHECK(gMemBcm.inFlight && hostSharedHeld);
+    gBusySchedule.assign(20, {0, 0, 0, 0, 0, 0, 0, 0});
+    gSleepCalls = 0;
+    gOnSleepStep = [&](size_t step) {
+        if (step == 1) rsc[statusIdx] = 1u; // hardware finishes while quiesce polls
+    };
+    sheng_cpufreq_sleep_quiesce();
+    gOnSleepStep = nullptr;
+    CHECK(!gMemBcm.inFlight && !hostSharedHeld && gMemBcm.tier == 0 && gMemBcm.acvVote == 0);
+
+    // 3. Wake back up and ramp again, then test automatic quiesce on sheng_system_sleeping 0->1 edge inside governorThread.
+    gBusySchedule = {{950, 950, 950, 950, 950, 950, 950, 950}};
+    gSleepCalls = 0;
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    CHECK(gDomain[2].votedKHz == 3187200 && gMemBcm.tier == 2);
+
+    sheng_system_sleeping = 1;
+    gBusySchedule = {{0, 0, 0, 0, 0, 0, 0, 0}};
+    gSleepCalls = 0;
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    CHECK(gDomain[0].votedKHz == 768000 && gDomain[1].votedKHz == 300000 && gDomain[2].votedKHz == 300000);
+    CHECK(gL3.votedKHz == 300000 && gMemBcm.tier == 0 && !hostSharedHeld);
+
+    sheng_system_sleeping = 0;
+    gMemBcm = {};
+    cleanup();
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::string scenario(argv[1]);
@@ -851,6 +1193,10 @@ int main(int argc, char **argv) {
     else if (scenario == "boost-default-off") result = boostDefaultOffTest();
     else if (scenario == "boost-thermal-gate") result = boostThermalGateTest();
     else if (scenario == "mem-bcm-completion") result = memBcmCompletionTest();
+    else if (scenario == "power-policy-lpm") result = powerPolicyLpmTest();
+    else if (scenario == "panel-off-policy") result = panelOffPolicyTest();
+    else if (scenario == "thermal-derating") result = thermalDeratingTest();
+    else if (scenario == "sleep-quiesce") result = sleepQuiesceTest();
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;

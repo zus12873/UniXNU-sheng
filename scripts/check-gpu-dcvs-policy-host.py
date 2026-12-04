@@ -5,25 +5,177 @@ import subprocess
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SRC = ROOT / "package" / "tests" / "gpu_dcvs_policy_host.cpp"
+PACKAGE = ROOT / "package"
+SRC = PACKAGE / "tests" / "gpu_dcvs_policy_host.cpp"
+
+EXTENDED_TEST = r"""// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include "GpuDcvsPolicy.h"
+
+namespace {
+int gFails = 0;
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        ++gFails; \
+    } \
+} while (0)
+
+ShengGpuDcvsInput makeIn(unsigned cur) {
+    ShengGpuDcvsInput in = {};
+    in.cur = cur;
+    in.span_active = 1;
+    in.active = true;
+    in.busy_active = true;
+    in.sum_busy = 1600000ull;
+    in.sum_ns = 16000000ull;
+    in.need_mhz = 100ull;
+    in.peak_mhz = 100ull;
+    in.disp_age_ns = UINT64_MAX;
+    in.gpu_mc = 60000;
+    return in;
+}
+
+void testBalancedLowPower() {
+    const auto base = sheng_gpu_dcvs_make_config(3, 6, 400, true, 95, 5);
+    const auto lpm = sheng_gpu_dcvs_effective_config(&base, SHENG_GPU_PM_LOW_POWER, false, 0);
+    CHECK(lpm.floor == 1 && lpm.active_floor == 3 && lpm.max_level == 5);
+    CHECK(!lpm.display_wake && !lpm.allow_boost && lpm.thermal_floor == 1);
+
+    ShengGpuDcvsState st = {};
+    // 90% load caps at L5 (475 MHz / 6.07 GB/s, no ACV L8).
+    auto in = makeIn(3);
+    in.sum_busy = 14400000ull;
+    auto d = sheng_gpu_dcvs_decide(&lpm, &in, &st);
+    CHECK(d.want == 5 && d.reason == 1);
+
+    // Touch boost and display-wait boost are disabled in Balanced Low Power.
+    in = makeIn(3);
+    in.touch_active = true;
+    in.disp_age_ns = 10000000ull;
+    d = sheng_gpu_dcvs_decide(&lpm, &in, &st);
+    CHECK(d.want == 3 && !d.display_boosted);
+    CHECK(!sheng_gpu_dcvs_eligible(&lpm, false, 60000, 3));
+
+    // Dropping from L8 immediately enforces max_level=5.
+    in = makeIn(8);
+    d = sheng_gpu_dcvs_decide(&lpm, &in, &st);
+    CHECK(d.want == 5);
+
+    // Idle drops cleanly to L1 (220 MHz / 2.14 GB/s).
+    in = makeIn(3);
+    in.span_active = 0;
+    in.active = false;
+    in.busy_active = false;
+    in.sum_busy = 0;
+    in.quiet_ns = 200000000ull;
+    d = sheng_gpu_dcvs_decide(&lpm, &in, &st);
+    CHECK(d.want == 1 && d.rested && d.reason == 4);
+}
+
+void testPanelOffPolicy() {
+    const auto base = sheng_gpu_dcvs_make_config(3, 6, 400, true, 95, 5);
+    const auto poff = sheng_gpu_dcvs_effective_config(&base, SHENG_GPU_PM_AUTO, true, 0);
+    CHECK(poff.floor == 1 && poff.active_floor == 1 && poff.max_level == 3);
+    CHECK(!poff.display_wake && !poff.allow_boost);
+    CHECK(sheng_gpu_dcvs_poll_ms(true, false, false) == 100u);
+    CHECK(sheng_gpu_dcvs_poll_ms(true, true, false) == 250u);
+    CHECK(sheng_gpu_dcvs_poll_ms(false, false, false) == 16u);
+    CHECK(sheng_gpu_dcvs_poll_ms(false, true, false) == 100u);
+
+    ShengGpuDcvsState st = {};
+    auto in = makeIn(6);
+    in.sum_busy = 14400000ull;
+    in.touch_active = true;
+    in.disp_age_ns = 5000000ull;
+    auto d = sheng_gpu_dcvs_decide(&poff, &in, &st);
+    CHECK(d.want == 3 && !d.display_boosted);
+
+    in = makeIn(3);
+    in.span_active = 0;
+    in.active = false;
+    in.busy_active = false;
+    in.sum_busy = 0;
+    in.quiet_ns = 80000000ull;
+    d = sheng_gpu_dcvs_decide(&poff, &in, &st);
+    CHECK(d.want == 1 && d.rested);
+}
+
+void testThermalCooldownToL1AndPressureCeilings() {
+    const auto base = sheng_gpu_dcvs_make_config(3, 6, 400, true, 95, 5);
+    const auto effAuto = sheng_gpu_dcvs_effective_config(&base, SHENG_GPU_PM_AUTO, false, 0);
+    CHECK(effAuto.floor == 3 && effAuto.active_floor == 6 && effAuto.max_level == 8 && effAuto.thermal_floor == 1);
+    CHECK(effAuto.display_wake && effAuto.allow_boost);
+
+    // GPU TSENS >= 95 C under runtime effective config cools all the way down to L1 (220 MHz), NOT stopping at L3!
+    ShengGpuDcvsState st = {};
+    auto in = makeIn(8);
+    in.sum_busy = 14400000ull;
+    in.gpu_mc = 95000;
+    auto d = sheng_gpu_dcvs_decide(&effAuto, &in, &st);
+    CHECK(d.want == 1 && d.cooling_sample && st.cooling);
+
+    // Holds cooling latch at 91 C (> 90 C resume) at L1.
+    in.gpu_mc = 91000;
+    d = sheng_gpu_dcvs_decide(&effAuto, &in, &st);
+    CHECK(d.want == 1 && d.cooling_sample && st.cooling);
+
+    // Recovers cleanly at 90 C.
+    in.gpu_mc = 90000;
+    d = sheng_gpu_dcvs_decide(&effAuto, &in, &st);
+    CHECK(d.want == 8 && !d.cooling_sample && !st.cooling);
+
+    // Multi-source thermal pressure ceilings: Moderate->L6, Heavy->L4, Trapping->L2, Sleeping->L1.
+    const unsigned expectedMax[5] = {8, 6, 4, 2, 1};
+    for (uint32_t lvl = 0; lvl <= 4; ++lvl) {
+        const auto cfg = sheng_gpu_dcvs_effective_config(&base, SHENG_GPU_PM_HIGH_POWER, false, lvl);
+        CHECK(cfg.max_level == expectedMax[lvl]);
+        ShengGpuDcvsState lst = {};
+        auto hi = makeIn(8);
+        hi.sum_busy = 14400000ull;
+        hi.gpu_mc = 60000;
+        auto res = sheng_gpu_dcvs_decide(&cfg, &hi, &lst);
+        CHECK(res.want == expectedMax[lvl]);
+    }
+}
+} // namespace
+
+int main() {
+    testBalancedLowPower();
+    testPanelOffPolicy();
+    testThermalCooldownToL1AndPressureCeilings();
+    if (gFails) {
+        std::fprintf(stderr, "gpu_dcvs_policy_extended_host: %d failures\n", gFails);
+        return 1;
+    }
+    std::printf("PASS: gpu_dcvs_policy_extended_host (LPM, PanelOff, Thermal L1, Pressure ceilings)\n");
+    return 0;
+}
+"""
+
+COMMON = [
+    "clang++",
+    "-std=c++17",
+    "-O2",
+    "-g",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-fsanitize=address,undefined",
+    "-fno-omit-frame-pointer",
+]
 
 with tempfile.TemporaryDirectory() as tmp:
-    exe = pathlib.Path(tmp) / "gpu_dcvs_policy_host"
-    subprocess.run(
-        [
-            "clang++",
-            "-std=c++17",
-            "-O2",
-            "-g",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            str(SRC),
-            "-o",
-            str(exe),
-        ],
-        check=True,
-    )
+    tmp_path = pathlib.Path(tmp)
+    exe = tmp_path / "gpu_dcvs_policy_host"
+    subprocess.run(COMMON + [str(SRC), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
+
+    ext_src = tmp_path / "gpu_dcvs_policy_extended_host.cpp"
+    ext_exe = tmp_path / "gpu_dcvs_policy_extended_host"
+    ext_src.write_text(EXTENDED_TEST)
+    subprocess.run(COMMON + ["-I", str(PACKAGE), str(ext_src), "-o", str(ext_exe)], check=True)
+    subprocess.run([str(ext_exe)], check=True)
+

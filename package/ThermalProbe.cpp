@@ -53,6 +53,9 @@ volatile uint32_t native_thermal_lmh[3][8];
 volatile int32_t native_thermal_limit[3][8];
 // Idle time of a CPU since boot in mach units (the kernel helper the governor uses).
 uint64_t sheng_cpu_idle_mach(int cpu) __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+void sheng_thermal_level_tick(void) __attribute__((weak_import));
 void sheng_thermal_probe(void);
 void sheng_thermal_sample(void);
 unsigned sheng_thermal_row(unsigned index, char *row, unsigned size);
@@ -179,13 +182,22 @@ IOLock *gBoostLock = nullptr;
 IOLock *gBoostSnapLock = nullptr; // Release-published after gBoostLock is initialized and the first sample is published.
 ShengThermalBoostSnapshot gBoostSnap = {};
 
+uint32_t readPanelOff() {
+    return (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
+}
+
+uint32_t readSleeping() {
+    return (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
+}
+
 void publishBoostSnapshot(uint32_t sampleCount) {
     if (!gBoostLock) return;
     uint64_t doneNs = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &doneNs);
+    const uint32_t effPeriodMs = gPeriodMs ? thermal_sampler_period_ms(gPeriodMs, 0u, readPanelOff()) : 0u;
     IOLockLock(gBoostLock);
     gBoostSnap.sample_ns = doneNs;
-    gBoostSnap.period_ms = gPeriodMs;
+    gBoostSnap.period_ms = effPeriodMs;
     gBoostSnap.sample_count = sampleCount;
     gBoostSnap.over_any = (native_thermal_over[0] | native_thermal_over[1] | native_thermal_over[2]) != 0 ? 1u : 0u;
     for (unsigned d = 0; d < 3; ++d) {
@@ -196,9 +208,27 @@ void publishBoostSnapshot(uint32_t sampleCount) {
 }
 
 void samplerThread(void *, wait_result_t) {
+    bool wasSleeping = false;
     for (;;) {
-        IOSleep(gPeriodMs);
+        const uint32_t sleeping = readSleeping();
+        const uint32_t panelOff = readPanelOff();
+        const uint32_t period = thermal_sampler_period_ms(gPeriodMs, sleeping, panelOff);
+        if (period == 0u) {
+            wasSleeping = true;
+            IOSleep(100);
+            continue;
+        }
+        if (wasSleeping) {
+            wasSleeping = false;
+            gLastAbs = 0;
+        }
+        IOSleep(period);
+        if (readSleeping()) {
+            wasSleeping = true;
+            continue;
+        }
         sheng_thermal_sample();
+        if (sheng_thermal_level_tick) sheng_thermal_level_tick();
     }
 }
 
@@ -217,7 +247,7 @@ extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
 }
 
 extern "C" void sheng_thermal_sample(void) {
-    if (!gReady || __atomic_test_and_set(&gBusy, __ATOMIC_ACQUIRE)) return;
+    if (!gReady || readSleeping() || __atomic_test_and_set(&gBusy, __ATOMIC_ACQUIRE)) return;
     sampleTemperatures();
     sampleDomains();
     const uint32_t count = native_thermal_info[1] + 1;
