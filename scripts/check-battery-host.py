@@ -27,12 +27,25 @@ REQUIRED_BATTERY_TOKENS = (
     '"PermanentFailureStatus"',
     '"MaximumCapacityPercent"',
     '"BatteryData"',
+    '"ChargerData"',
+    '"NotChargingReason"',
+    '"SlowChargingReason"',
+    '0x400000u',
+    'setExternalChargeCapable(s.external && !s.charge_inhibited)',
+    'BmSmartChg',
+    'bm.smart_chg_mode',
 )
 
 battery_src = (PACKAGE / 'ShengBattery.cpp').read_text()
 missing = [tok for tok in REQUIRED_BATTERY_TOKENS if tok not in battery_src]
 if missing:
     raise SystemExit(f'FAIL battery contract: missing {missing} in ShengBattery.cpp')
+
+battmgr_src = (PACKAGE / 'ShengBattmgr.c').read_text()
+if 'put32(out + 16, SHENG_BATTMGR_INPUT_SUSPEND)' in battmgr_src or 'prop == SHENG_BATTMGR_INPUT_SUSPEND' in battmgr_src:
+    raise SystemExit('FAIL battmgr contract: 0x2a (SHENG_BATTMGR_INPUT_SUSPEND) must be read-only, never written')
+if 'put32(out + 16, SHENG_BATTMGR_SMART_CHG)' not in battmgr_src:
+    raise SystemExit('FAIL battmgr contract: missing OP_BOARD_SET write to SHENG_BATTMGR_SMART_CHG (0x70)')
 
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'battmgr-host'

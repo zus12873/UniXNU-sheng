@@ -6,8 +6,8 @@
  * now 9 (uA), thermal level 10, its max 11, charge current 12 (uA), temperature 13 (hundredths of a degree), technology 14, charge
  * counter 15 (uAh), cycle count 16, full design 17 (uAh), full 18 (uAh), model 19 (a string), time to full 20 (s), time to empty 21 (s).
  * USB: online 0, voltage now 1 (uV), voltage max 2, current now 3 (uA), current max 4, input current limit 5, type 6, adapter type 7.
- * Board: battery authenticated 3, adapter type 7, PD adapter authenticated 0x18, input suspended 0x2a, adapter watts 0x33, the fuel
- * gauges 0x8a/0x8b and 0xa6/0xa7, second cell authenticated 0xa5. */
+ * Board: battery authenticated 3, adapter type 7, PD adapter authenticated 0x18, input suspended 0x2a, adapter watts 0x33, smart_chg
+ * 0x70, the fuel gauges 0x8a/0x8b and 0xa6/0xa7, second cell authenticated 0xa5. */
 static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmStatus] = {SHENG_BATTMGR_OP_BATTERY_GET, 0, 0},
     [BmPresent] = {SHENG_BATTMGR_OP_BATTERY_GET, 2, 0},
@@ -41,7 +41,8 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmPdVerified] = {SHENG_BATTMGR_OP_BOARD_GET, 0x18, 0},
     [BmAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0x03, 1},
     [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa5, 1},
-    [BmInputSuspend] = {SHENG_BATTMGR_OP_BOARD_GET, 0x2a, 0},
+    [BmInputSuspend] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_INPUT_SUSPEND, 0},
+    [BmSmartChg] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_SMART_CHG, 0},
     [BmHealth] = {SHENG_BATTMGR_OP_BATTERY_GET, 1, 1},
     [BmSoh] = {SHENG_BATTMGR_OP_BATTERY_GET, 5, 1},
 };
@@ -54,6 +55,16 @@ static void header(uint8_t *out, uint32_t opcode)
     put32(out, SHENG_BATTMGR_OWNER);
     put32(out + 4, SHENG_BATTMGR_TYPE_REQUEST);
     put32(out + 8, opcode);
+}
+
+static uint32_t smart_chg_payload(const ShengBattmgr *b, int8_t action)
+{
+    if (action == 1) {
+        const uint32_t flag = b->smart_chg_mode == 2 ? SHENG_SMART_CHG_GLOBAL_ENABLE : SHENG_SMART_CHG_NAV_ENABLE;
+        return ((uint32_t)b->charge_limit_pct << 16) | flag;
+    }
+    if (b->smart_chg_clear_stage >= 2) return 0u;
+    return b->smart_chg_mode == 2 ? SHENG_SMART_CHG_GLOBAL_DISABLE : SHENG_SMART_CHG_NAV_DISABLE;
 }
 
 static void check_charge_limit(ShengBattmgr *b);
@@ -83,20 +94,36 @@ void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct)
     if (limit_pct != 0u && (limit_pct < SHENG_BATTMGR_CHARGE_LIMIT_MIN || limit_pct > SHENG_BATTMGR_CHARGE_LIMIT_MAX))
         limit_pct = 0u;
     if (b->charge_limit_pct == (uint8_t)limit_pct) return;
+    const uint8_t was_faulted = b->charge_limit_faulted;
     b->charge_limit_pct = (uint8_t)limit_pct;
     b->charge_limit_faulted = 0;
     if (limit_pct == 0u) {
-        if (b->charge_suspended_by_us || b->suspend_wanted == 1 || b->suspend_in_flight == 1) {
+        if (b->suspend_wanted == 0) {
+            if (b->smart_chg_clear_stage == 0) b->smart_chg_clear_stage = 1;
+        } else if (b->charge_suspended_by_us || b->smart_chg_applied_pct ||
+                   b->suspend_wanted == 1 || b->suspend_in_flight >= 0 || b->suspend_acked == 1) {
             b->suspend_wanted = 0;
             b->suspend_acked = -1;
             b->suspend_tries = 0;
             b->suspend_verify_pending = 0;
+            b->smart_chg_clear_stage = 1;
         } else {
             b->suspend_wanted = -1;
+            b->suspend_acked = -1;
+            b->suspend_tries = 0;
+            b->suspend_verify_pending = 0;
+            b->smart_chg_clear_stage = 0;
+            b->smart_chg_mode = 0;
+        }
+    } else {
+        if (was_faulted || b->smart_chg_mode == 0) b->smart_chg_mode = 1;
+        b->smart_chg_clear_stage = 0;
+        if (b->cycles_done > 0) {
+            b->suspend_wanted = 1;
+            b->suspend_acked = -1;
+            b->suspend_tries = 0;
             b->suspend_verify_pending = 0;
         }
-    } else if (b->cycles_done > 0) {
-        check_charge_limit(b);
     }
 }
 
@@ -146,11 +173,15 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
     if (b->suspend_wanted >= 0 && b->suspend_wanted != b->suspend_acked && b->suspend_tries < SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
+        if (b->suspend_wanted == 1 && b->smart_chg_mode == 0) b->smart_chg_mode = 1;
+        if (b->suspend_wanted == 0 && b->smart_chg_clear_stage == 0) b->smart_chg_clear_stage = 1;
+        const uint32_t val = smart_chg_payload(b, b->suspend_wanted);
         header(out, SHENG_BATTMGR_OP_BOARD_SET);
         put32(out + 12, 0);
-        put32(out + 16, SHENG_BATTMGR_INPUT_SUSPEND);
-        put32(out + 20, (uint32_t)b->suspend_wanted);
+        put32(out + 16, SHENG_BATTMGR_SMART_CHG);
+        put32(out + 20, val);
         b->suspend_in_flight = b->suspend_wanted;
+        b->suspend_in_flight_val = val;
         b->suspend_acked = -1;  /* after a timeout the firmware may still have applied this write */
         b->suspend_tries++;
         return SHENG_BATTMGR_REQUEST_BYTES;
@@ -192,17 +223,31 @@ static void check_limit(ShengBattmgr *b)
     b->limit_due = want;
 }
 
-/* Fails safe to firmware default (BmInputSuspend = 0) so charging can never remain wedged off after a write or verify error. */
-static void suspend_fallback_clear(ShengBattmgr *b)
+/* Fails safe to firmware default (XM_PROP_SMART_CHG disabled via two-stage clear) so charging cannot remain wedged. */
+static void smart_chg_fallback_clear(ShengBattmgr *b)
 {
     b->charge_limit_faulted = 1;
     b->suspend_verify_pending = 0;
     b->suspend_wanted = 0;
     b->suspend_acked = -1;
     b->suspend_tries = 0;
+    b->smart_chg_clear_stage = 1;
 }
 
-/* After a cycle: verify any pending BmInputSuspend read-back, then apply opt-in hysteresis charge-limit policy. */
+static void smart_chg_give_up_clear(ShengBattmgr *b)
+{
+    b->charge_limit_faulted = 1;
+    b->suspend_verify_pending = 0;
+    b->suspend_wanted = -1;
+    b->suspend_acked = -1;
+    b->suspend_tries = 0;
+    b->charge_suspended_by_us = 0;
+    b->smart_chg_applied_pct = 0;
+    b->smart_chg_clear_stage = 0;
+    b->smart_chg_mode = 0;
+}
+
+/* After a cycle: verify any pending XM_PROP_SMART_CHG (0x70) read-back, then maintain hardware-bypass limit policy. */
 static void check_charge_limit(ShengBattmgr *b)
 {
     if (b->suspend_verify_pending > 1) {
@@ -211,62 +256,99 @@ static void check_charge_limit(ShengBattmgr *b)
     }
     if (b->suspend_verify_pending == 1) {
         b->suspend_verify_pending = 0;
-        const int read_ok = ((b->valid >> BmInputSuspend) & 1u) != 0;
-        const int actual = read_ok ? (b->value[BmInputSuspend] != 0) : -1;
-        if (b->suspend_acked >= 0 && actual == b->suspend_acked) {
-            b->charge_suspended_by_us = (uint8_t)(b->suspend_acked == 1);
-            if (b->suspend_wanted == b->suspend_acked) b->suspend_wanted = -1;
-        } else if (b->suspend_acked >= 0) {
-            const int8_t failed_val = b->suspend_acked;
-            b->suspend_result = -5;
-            b->errors++;
-            b->suspend_acked = -1;
-            if (b->suspend_tries >= SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
-                if (failed_val == 1) {
-                    suspend_fallback_clear(b);
-                } else {
-                    b->charge_limit_faulted = 1;
-                    b->suspend_wanted = -1;
-                    b->charge_suspended_by_us = 0;
-                }
+        const int read_ok = ((b->valid >> BmSmartChg) & 1u) != 0;
+        const uint32_t rb = read_ok ? (uint32_t)b->value[BmSmartChg] : 0u;
+        if (b->suspend_acked == 1) {
+            if (read_ok && rb != 0u) {
+                b->charge_suspended_by_us = 1;
+                b->smart_chg_applied_pct = b->charge_limit_pct;
+                b->smart_chg_clear_stage = 0;
+                b->suspend_tries = 0;
+                if (b->suspend_wanted == 1) b->suspend_wanted = -1;
+            } else if (read_ok && rb == 0u && b->smart_chg_mode == 1) {
+                /* ADSP ignored nav mode (0x03): automatically fall back once to global mode (0x11). */
+                b->smart_chg_mode = 2;
+                b->charge_suspended_by_us = 0;
+                b->smart_chg_applied_pct = 0;
+                b->suspend_acked = -1;
+                b->suspend_tries = 0;
+                b->suspend_wanted = 1;
+                return;
             } else {
-                b->suspend_wanted = failed_val;
+                b->suspend_result = -5;
+                b->errors++;
+                b->suspend_acked = -1;
+                if (b->suspend_tries >= SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
+                    smart_chg_fallback_clear(b);
+                    return;
+                }
+                b->suspend_wanted = 1;
+                return;
+            }
+        } else if (b->suspend_acked == 0) {
+            if (read_ok && rb == 0u) {
+                b->charge_suspended_by_us = 0;
+                b->smart_chg_applied_pct = 0;
+                b->smart_chg_mode = 0;
+                b->smart_chg_clear_stage = 0;
+                b->suspend_tries = 0;
+                if (b->suspend_wanted == 0) b->suspend_wanted = -1;
+            } else if (read_ok && rb != 0u && b->smart_chg_clear_stage < 2) {
+                /* Two-step clean disable: mode-disable (0x02/0x10) left read-back non-zero -> follow up with 0x00. */
+                b->smart_chg_clear_stage = 2;
+                b->suspend_acked = -1;
+                b->suspend_tries = 0;
+                b->suspend_wanted = 0;
+                return;
+            } else {
+                b->suspend_result = -5;
+                b->errors++;
+                b->suspend_acked = -1;
+                if (b->suspend_tries >= SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
+                    smart_chg_give_up_clear(b);
+                    return;
+                }
+                b->suspend_wanted = 0;
                 return;
             }
         }
     }
 
-    ShengBatterySnapshot s;
-    sheng_battmgr_snapshot(b, &s);
-
-    if (b->charge_limit_pct == 0 || b->charge_limit_faulted || (s.external_known && !s.external)) {
-        if (b->charge_suspended_by_us || b->suspend_wanted == 1) {
+    if (b->charge_limit_pct == 0 || b->charge_limit_faulted) {
+        if (b->charge_suspended_by_us || b->smart_chg_applied_pct || b->suspend_wanted == 1) {
             if (b->suspend_wanted != 0) {
                 b->suspend_wanted = 0;
                 b->suspend_acked = -1;
                 b->suspend_tries = 0;
+                b->suspend_verify_pending = 0;
+                if (b->smart_chg_clear_stage == 0) b->smart_chg_clear_stage = 1;
             }
         }
         return;
     }
 
-    if (!s.external_known || !s.external || !s.charge_known) return;
+    if (b->suspend_in_flight >= 0 || b->suspend_wanted >= 0 || b->suspend_verify_pending > 0) return;
 
-    if (s.percent >= (int)b->charge_limit_pct) {
-        const int fw_suspended = ((b->valid >> BmInputSuspend) & 1u) != 0 && b->value[BmInputSuspend] != 0;
-        if ((!b->charge_suspended_by_us || !fw_suspended) && b->suspend_wanted != 1) {
-            b->suspend_wanted = 1;
-            b->suspend_acked = -1;
-            b->suspend_tries = 0;
-        }
-    } else if (s.percent <= (int)b->charge_limit_pct - (int)SHENG_BATTMGR_CHARGE_LIMIT_HYST) {
-        if (b->charge_suspended_by_us || b->suspend_wanted == 1) {
-            if (b->suspend_wanted != 0) {
-                b->suspend_wanted = 0;
-                b->suspend_acked = -1;
-                b->suspend_tries = 0;
-            }
-        }
+    if (b->smart_chg_applied_pct != b->charge_limit_pct) {
+        if (b->smart_chg_mode == 0) b->smart_chg_mode = 1;
+        b->smart_chg_clear_stage = 0;
+        b->suspend_wanted = 1;
+        b->suspend_acked = -1;
+        b->suspend_tries = 0;
+        return;
+    }
+
+    /* Do NOT clear smart_chg when unplugged. If ADSP later resets BmSmartChg to 0 while externally powered
+     * (e.g. across replug), re-apply bounded by suspend_tries so it can never oscillate. */
+    ShengBatterySnapshot s;
+    sheng_battmgr_snapshot(b, &s);
+    if (s.external && b->charge_suspended_by_us && ((b->valid >> BmSmartChg) & 1u) != 0 && b->value[BmSmartChg] == 0) {
+        if (b->smart_chg_mode == 0) b->smart_chg_mode = 1;
+        b->charge_suspended_by_us = 0;
+        b->smart_chg_clear_stage = 0;
+        b->suspend_wanted = 1;
+        b->suspend_acked = -1;
+        b->suspend_tries = 0;
     }
 }
 
@@ -291,18 +373,18 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
     if (b->keyboard_in_flight >= 0) {b->keyboard_in_flight = -1; b->keyboard_result = -60; b->timeouts++; return;}
     if (b->suspend_in_flight >= 0) {
         const int8_t sent = b->suspend_in_flight;
+        const uint32_t sent_val = b->suspend_in_flight_val;
         b->suspend_in_flight = -1;
+        b->suspend_in_flight_val = 0;
         b->suspend_acked = -1;
         b->suspend_result = -60;
         b->timeouts++;
-        if (sent == 1) b->charge_suspended_by_us = 1;  /* firmware may still have applied suspend=1 before reply was lost */
-        if (b->suspend_tries >= SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
+        if (b->suspend_wanted == sent && sent_val == smart_chg_payload(b, sent) &&
+            b->suspend_tries >= SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
             if (sent == 1) {
-                suspend_fallback_clear(b);
+                smart_chg_fallback_clear(b);
             } else {
-                b->charge_limit_faulted = 1;
-                b->suspend_wanted = -1;
-                b->charge_suspended_by_us = 0;
+                smart_chg_give_up_clear(b);
             }
         }
         return;
@@ -341,31 +423,42 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
             b->keyboard_in_flight = -1;
             return BmAnswer;
         }
-        if (prop == SHENG_BATTMGR_INPUT_SUSPEND) {
+        if (prop == SHENG_BATTMGR_SMART_CHG) {
             if (b->suspend_in_flight < 0) {b->ignored++; return BmIgnored;}
             const int8_t sent = b->suspend_in_flight;
+            const uint32_t sent_val = b->suspend_in_flight_val;
             b->suspend_in_flight = -1;
+            b->suspend_in_flight_val = 0;
             b->suspend_result = (int32_t)le32(data + 20);
+            const int matches_current = b->suspend_wanted == sent && sent_val == smart_chg_payload(b, sent);
             if (!b->suspend_result) {
-                b->suspend_acked = sent;
                 b->suspend_sets++;
-                if (sent == 1) b->charge_suspended_by_us = 1;
-                if (b->suspend_wanted == sent) {
-                    const int passed_field = b->cursor != NO_CYCLE && b->cursor > BmInputSuspend;
+                if (matches_current) {
+                    b->suspend_acked = sent;
+                    const int passed_field = b->cursor != NO_CYCLE && b->cursor > BmSmartChg;
                     b->suspend_verify_pending = passed_field ? 2 : 1;
                     if (b->cursor == NO_CYCLE || passed_field)
-                        sheng_battmgr_refresh(b, 0);  /* read BmInputSuspend back after this write */
+                        sheng_battmgr_refresh(b, 0);  /* read BmSmartChg back after this write */
+                } else {
+                    b->suspend_acked = -1;
+                    if (sent == 1) b->smart_chg_applied_pct = (uint8_t)(sent_val >> 16);
                 }
             } else {
                 b->errors++;
                 b->suspend_acked = -1;
-                if (b->suspend_tries >= SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
+                if (matches_current && b->suspend_tries >= SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
                     if (sent == 1) {
-                        suspend_fallback_clear(b);
+                        if (b->charge_suspended_by_us || b->smart_chg_applied_pct) {
+                            smart_chg_fallback_clear(b);
+                        } else {
+                            b->charge_limit_faulted = 1;
+                            b->suspend_wanted = -1;
+                            b->suspend_verify_pending = 0;
+                            b->smart_chg_mode = 0;
+                            b->smart_chg_clear_stage = 0;
+                        }
                     } else {
-                        b->charge_limit_faulted = 1;
-                        b->suspend_wanted = -1;
-                        b->charge_suspended_by_us = 0;
+                        smart_chg_give_up_clear(b);
                     }
                 }
             }
@@ -436,7 +529,10 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
     }
     /* A weak 500 mA SDP computer port with net battery drain is connected externally, not actively charging. */
     const int sdp_net_discharge = s->external && adapter == 1 && HAS(BmCurrent) && s->current_ma < -50;
-    s->charging = s->external && status == 1 && !sdp_net_discharge;
+    const int bypass_holding = s->external && b->charge_suspended_by_us && b->charge_limit_pct > 0 &&
+                               s->percent >= (int)b->charge_limit_pct && (!HAS(BmCurrent) || s->current_ma <= 150);
+    s->charge_inhibited = bypass_holding;
+    s->charging = s->external && status == 1 && !sdp_net_discharge && !bypass_holding;
     s->fully_charged = s->external && (status == 4 || s->percent == 100);
     s->warn = s->present && s->external_known && !s->external && s->charge_known && s->percent <= 10;
     s->critical = s->present && s->external_known && !s->external && s->percent <= 2;

@@ -24,6 +24,11 @@ extern "C" {
 #define SHENG_BATTMGR_OP_BOARD_GET 0x50u  /* the board's own properties, same request and answer shape: fuel gauges, charger state */
 #define SHENG_BATTMGR_OP_BOARD_SET 0x51u
 #define SHENG_BATTMGR_INPUT_SUSPEND 0x2au
+#define SHENG_BATTMGR_SMART_CHG 0x70u
+#define SHENG_SMART_CHG_NAV_ENABLE 0x03u
+#define SHENG_SMART_CHG_NAV_DISABLE 0x02u
+#define SHENG_SMART_CHG_GLOBAL_ENABLE 0x11u
+#define SHENG_SMART_CHG_GLOBAL_DISABLE 0x10u
 #define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
 #define SHENG_BATTMGR_REQUEST_BYTES 24u
 #define SHENG_BATTMGR_ENABLE_BYTES 28u
@@ -44,7 +49,7 @@ enum {
      * thermal level, the charge current the charger runs, the board's view of the adapter (type, watts, PD authenticated), battery
      * authentication of both cells, input suspended, battery health and state of health */
     BmUsbAdapter, BmUsbLimit, BmUsbMax, BmChargeType, BmThermalLevel, BmChargeCurrent, BmRealType, BmPowerMax, BmPdVerified,
-    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmHealth, BmSoh, BmFields
+    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmSmartChg, BmHealth, BmSoh, BmFields
 };
 
 typedef struct {
@@ -66,12 +71,16 @@ typedef struct {
     uint8_t keyboard_tries;
     uint32_t keyboard_sets;
     int32_t keyboard_result;
-    /* Opt-in hysteresis charge limit (0 disabled/default, 60..95 %) via OP_BOARD_SET 0x2a (BmInputSuspend). */
+    /* Opt-in hardware bypass charge limit (0 disabled/default, 60..95 %) via OP_BOARD_SET 0x70 (XM_PROP_SMART_CHG). */
     uint8_t charge_limit_pct;
-    uint8_t charge_suspended_by_us;
+    uint8_t charge_suspended_by_us;   /* 1 when smart_chg is active and read-back != 0 */
     uint8_t charge_limit_faulted;
-    int8_t suspend_wanted, suspend_acked, suspend_in_flight; /* -1 none/unknown, 0 allow, 1 suspend */
+    uint8_t smart_chg_mode;           /* 0 none, 1 nav (0x03/0x02), 2 global (0x11/0x10) */
+    uint8_t smart_chg_applied_pct;
+    uint8_t smart_chg_clear_stage;    /* 0 none, 1 sent mode-disable (0x02/0x10), 2 sent 0x00 */
+    int8_t suspend_wanted, suspend_acked, suspend_in_flight; /* -1 none/unknown, 0 disable, 1 enable */
     uint8_t suspend_tries, suspend_verify_pending;
+    uint32_t suspend_in_flight_val;
     uint32_t suspend_sets;
     int32_t suspend_result;
 } ShengBattmgr;
@@ -80,7 +89,7 @@ typedef struct {
  * board's two fuel gauges (remaining over full, both summed) when they answer, else from the battery's capacity property; the board
  * reports the current with discharge positive, the power source with charge positive. */
 typedef struct {
-    int present, external, charging, fully_charged, warn, critical;
+    int present, external, charging, charge_inhibited, fully_charged, warn, critical;
     int percent;                  /* 0..100 */
     int charge_known;             /* percent comes from a reading, not a default */
     int external_known, status_known; /* unknown charger state must not publish a disconnect */
@@ -112,7 +121,7 @@ enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 
 void sheng_battmgr_init(ShengBattmgr *b);
 /* Queue the latest cover state. Calls are serialized by the battery work loop. */
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
-/* Configure opt-in hysteresis charge limit: 0 disables (and clears any suspend we asserted); 60..95 enables. */
+/* Configure opt-in hardware bypass charge limit: 0 disables (two-stage clear on 0x70); 60..95 enables. */
 void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct);
 /* The notification enable request (sent once the channel is up). */
 uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES]);
