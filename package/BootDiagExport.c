@@ -120,9 +120,9 @@ static const char d_wifi_log[] BDE_DC = "The WiFi module's last 512 lines";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_log, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_wifi_log, "A",
             d_wifi_log);
 
-// Diagnostic AWDL receive-ring selection variant (awdl=1 only): 0 is the default; 1-3 select a test variant that the WiFi
-// worker applies at its next step and reverts to 0 after 60 s, so a variant that stalls en0 recovers on its own. The
-// counters it is judged by are the "awdl: md" lines of kern.unixnu_wifi_log.
+// Diagnostic AWDL receive variant (awdl=1 only), 0 by default. Bits 0-1 pick a test RXDMA ring selection, bit 2 turns the
+// standalone monitor vdev off, bit 3 keeps the setting; otherwise the WiFi worker reverts it to 0 after 60 s, so a
+// variant that stalls en0 recovers on its own. It is judged by the "awdl: md" lines of kern.unixnu_wifi_log.
 extern int nw_awdl_diag_rxcfg(int set, int value) __attribute__((weak_import));
 static int unixnu_awdl_rxcfg SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
