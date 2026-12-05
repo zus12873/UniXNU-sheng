@@ -872,14 +872,26 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
     static unsigned shown; const int type = rq->req_type; const bool first = type >= 0 && type < 256 && !(gLogged[type / 32] & (1u << (type % 32)));
     if (type >= 0 && type < 256) gLogged[type / 32] |= 1u << (type % 32);
     const bool joinState = type == kAssociate || type == kAssociateResult || type == kAuthType || type == kState || type == kDisassociate;
+    bool repeat = false;
     if (joinState) {
       nw_wifi_status current; visible_status(current);
-      log(6, "wifi-net: state op %d %c ret %d sta %u pending %u res %d rssi %d", type,
-          cmd == SIOCSA80211 ? 'S' : 'G', e, current.state,
-          __atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE), gAssocResult, current.signal_dbm);
+      const unsigned pending = __atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE);
+      // airportd polls the join state tens of times a second while a join hangs; an identical poll is logged at most
+      // every 2 s, with the number of polls it stands for, so they cannot push everything else out of the 512-line log
+      static uint64_t lastSig, lastMs; static unsigned same;
+      const uint64_t sig = (uint64_t)(uint8_t)type | (uint64_t)(cmd == SIOCSA80211) << 8 | (uint64_t)(uint8_t)e << 9 |
+                           (uint64_t)(uint8_t)current.state << 17 | (uint64_t)(pending & 0xff) << 25 |
+                           (uint64_t)(uint8_t)gAssocResult << 33 | (uint64_t)(uint32_t)rq->req_val << 41;
+      const uint64_t now = continuous_ms();
+      if (sig == lastSig && now - lastMs < 2000) { ++same; repeat = true; }
+      else {
+        log(6, "wifi-net: state op %d %c ret %d sta %u pending %u res %d rssi %d (+%u same)", type,
+            cmd == SIOCSA80211 ? 'S' : 'G', e, current.state, pending, gAssocResult, current.signal_dbm, same);
+        lastSig = sig; lastMs = now; same = 0;
+      }
     }
     // (uc: through the interface's user client, which hands the caller this result; ioctl: the caller sees -1 and errno)
-    if (shown < 300 || first || joinState) { ++shown; log(6, "wifi-net: request %u: %s type %d %s len %u val %d -> %d (len %u val %d)", shown, ifp == kKernelRequest ? "uc" : "ioctl", type, cmd == SIOCSA80211 ? "set" : "get", len, val, e, rq->req_len, rq->req_val); }
+    if (!repeat && (shown < 300 || first || joinState)) { ++shown; log(6, "wifi-net: request %u: %s type %d %s len %u val %d -> %d (len %u val %d)", shown, ifp == kKernelRequest ? "uc" : "ioctl", type, cmd == SIOCSA80211 ? "set" : "get", len, val, e, rq->req_len, rq->req_val); }
     return e;
   }
   case SIOCGIFMEDIA: {
