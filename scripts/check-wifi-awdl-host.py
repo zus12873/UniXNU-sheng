@@ -552,9 +552,11 @@ int main() {
     int tx0 = drv.tx_action_calls, svc0 = drv.set_service_tlvs_calls;
     CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_SVC_REQ, &val, &len, buf, sizeof(buf)) == 0);
     CHECK(st.active_service_count == 2u && st.service_tlvs_len == dlen);
-    /* Combined set_service_tlvs carries 14 B 0x06 ServiceParams + 13 B 0x01/0x02 = 27 B! */
-    CHECK(drv.set_service_tlvs_calls == svc0 + 1 && drv.last_service_tlvs.size() == 14u + dlen);
-    CHECK(drv.last_service_tlvs[0] == 0x06u && drv.last_service_tlvs[14] == 0x01u);
+    /* The records are stored as given, but only valid 0x02 records reach the air (re-encoded, see the on-air
+     * records block): the 0x01 never does, and this 0x02 does not parse. The 0x06 keeps IOCTL 119's bitmap and
+     * its SUI goes up by one for the 0x02 IOCTL. */
+    CHECK(drv.set_service_tlvs_calls == svc0 + 1 && drv.last_service_tlvs.size() == 14u);
+    CHECK(drv.last_service_tlvs[0] == 0x06u && drv.last_service_tlvs[6] == 0x56u && drv.last_service_tlvs[7] == 0x12u);
     /* Local records are carried on scheduled PSF/MIF (no bare ch-44-pinned tx_action). */
     CHECK(drv.tx_action_calls == tx0);
 
@@ -589,7 +591,7 @@ int main() {
       expected_extra += rlen;
     }
     CHECK(st.active_service_count == 12u && st.service_tlvs_len == dlen + expected_extra);
-    CHECK(drv.last_service_tlvs.size() == 14u + dlen + expected_extra);
+    CHECK(drv.last_service_tlvs.size() == 14u); /* stored in full; none of these parse, so only the 0x06 is sent */
 
     // Clear all local services (delete_request=1, data_len=0) & clear SERVICE_PARAMS bitmask.
     memset(buf, 0, 64);
@@ -1056,6 +1058,117 @@ int main() {
     }
     CHECK(nodes.event_drops > 0u);
     CHECK(sheng_awdl_nodes_take_events(&nodes, evs, SHENG_AWDL_MAX_NODE_EVENTS) == SHENG_AWDL_MAX_NODE_EVENTS);
+  }
+
+  // 26C5035r on-air service records. wifip2pd hands IOCTL 120 0x02 records with D2D-coded names
+  // (keyLen | name 00 rrtype 01 | valLen | 00 00 | value); the kernel re-encodes them before they go on air
+  // (IO80211ServiceRequestDescriptor: putAsNameD2Dv1, compressAwdl, copyData; buildServiceResponseTlvs):
+  // 02 | len | nameLen (n + 1) | AWDL-compressed name | rrtype | rdlen | 00 00 | rdata. The Mac's wifip2pd
+  // rejects the whole frame on any other layout. Only airdrop/airplay/raop names go on air, PTR then SRV then TXT;
+  // the ip6.arpa PTR becomes the ARPA (0x10) host; 0x01 never goes on air; 0x06 carries the SUI (+1 per 0x02
+  // IOCTL) and the SSTH bitmap (CRC-8 of each expanded record name).
+  {
+    MockDriver d2;
+    static struct sheng_awdl_ioctl_state s2;
+    sheng_awdl_state_init(&s2, en0_mac);
+    const struct sheng_awdl_ops o2 = {
+      &d2, m_configure, m_set_chanseq, m_status_get, m_country_get,
+      m_sleep_quiesce, m_post_event, m_set_link, m_wake, m_tx_action, m_set_service_tlvs, m_presence_done
+    };
+    typedef std::vector<uint8_t> B;
+    auto lbl = [](B &v, const char *t) { v.push_back((uint8_t)strlen(t)); v.insert(v.end(), t, t + strlen(t)); };
+    auto cat = [](B a, const B &b) { a.insert(a.end(), b.begin(), b.end()); return a; };
+    auto rec = [](const B &name, uint8_t rr, const B &value) {
+      B key = name; key.push_back(0); key.push_back(rr); key.push_back(1);
+      const size_t vl = 2u + key.size() + 4u + value.size();
+      B t = { 0x02, (uint8_t)vl, (uint8_t)(vl >> 8), (uint8_t)key.size(), (uint8_t)(key.size() >> 8) };
+      t.insert(t.end(), key.begin(), key.end());
+      t.push_back((uint8_t)value.size()); t.push_back((uint8_t)(value.size() >> 8)); t.push_back(0); t.push_back(0);
+      t.insert(t.end(), value.begin(), value.end());
+      return t;
+    };
+    auto svc = [&](const B &tlvs, int del) {
+      B b(20u + tlvs.size(), 0);
+      const uint32_t v1 = 1u;
+      memcpy(b.data(), &v1, 4);
+      b[10] = (uint8_t)(del ? 1 : 0);
+      const uint16_t dl = (uint16_t)tlvs.size();
+      memcpy(b.data() + 16, &dl, 2);
+      if (!tlvs.empty()) memcpy(b.data() + 20, tlvs.data(), tlvs.size());
+      uint32_t l = (uint32_t)b.size();
+      int32_t v = 0;
+      return sheng_awdl_handle_ioctl(&s2, &o2, &err, 1, SHENG_A80211_AWDL_PEER_SVC_REQ, &v, &l, b.data(), (uint32_t)b.size());
+    };
+    const char *inst = "123456789abc";
+    const char *host = "0123abcd-0000-4000-8000-0123456789ab";
+    const B tcp_d2d = { 0xc0, 0x0c }, local_d2d = { 0xc0, 0x11 }, self_d2d = { 0xc0, 0x27 };
+    B n_svc; lbl(n_svc, "_airdrop"); n_svc = cat(n_svc, tcp_d2d);
+    B n_inst; lbl(n_inst, inst); n_inst = cat(n_inst, n_svc);
+    B n_app; lbl(n_app, "_appsvcprepair"); n_app = cat(n_app, tcp_d2d);
+    B n_arpa; lbl(n_arpa, "b"); lbl(n_arpa, "a"); lbl(n_arpa, "9"); lbl(n_arpa, "8"); lbl(n_arpa, "ip6"); lbl(n_arpa, "arpa");
+    B v_inst; lbl(v_inst, inst); v_inst = cat(v_inst, self_d2d);
+    B v_host; lbl(v_host, host); v_host = cat(v_host, local_d2d);
+    B v_srv = { 0x00, 0x00, 0x00, 0x00, 0x22, 0x42 }; v_srv = cat(v_srv, v_host);
+    B v_txt; lbl(v_txt, "flags=111611");
+    B v_app; lbl(v_app, "Tablet"); v_app = cat(v_app, self_d2d);
+    const B r_arpa = rec(n_arpa, 0x0c, v_host), r_app = rec(n_app, 0x0c, v_app), r_ptr = rec(n_svc, 0x0c, v_inst);
+    const B r_txt = rec(n_inst, 0x10, v_txt), r_srv = rec(n_inst, 0x21, v_srv);
+    B r_browse = { 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }; r_browse = cat(r_browse, n_svc);
+    r_browse.push_back(0); r_browse.push_back(0x0c); r_browse.push_back(1);
+    r_browse[1] = (uint8_t)(r_browse.size() - 3u);
+    CHECK(svc(r_arpa, 0) == 0 && svc(r_app, 0) == 0 && svc(r_browse, 0) == 0 && svc(r_ptr, 0) == 0);
+    CHECK(svc(r_txt, 0) == 0 && svc(r_srv, 0) == 0);
+    CHECK(s2.active_service_count == 6u); /* stored as given */
+
+    // Expected on air: 0x06 (SUI 5: five 0x02 IOCTLs; SSTH of _airdrop._tcp, <inst>._airdrop._tcp and
+    // _appsvcprepair._tcp: CRC-8 0x9e, 0x18, 0x2d -> byte map 0x00080028, bytes 01 20 40), 0x10, PTR, SRV, TXT.
+    B want = { 0x06, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x28, 0x00, 0x08, 0x00, 0x01, 0x20, 0x40 };
+    B arpa_v = { 0x03 }; lbl(arpa_v, host); arpa_v.push_back(0xc0); arpa_v.push_back(0x0c);
+    want.push_back(0x10); want.push_back((uint8_t)arpa_v.size()); want.push_back(0); want = cat(want, arpa_v);
+    B on_inst; lbl(on_inst, inst); on_inst.push_back(0xc0); on_inst.push_back(0x07);
+    auto air = [&](const B &name, uint8_t rr, const B &rdata) {
+      const size_t vl = name.size() + rdata.size() + 7u;
+      B t = { 0x02, (uint8_t)vl, (uint8_t)(vl >> 8), (uint8_t)(name.size() + 1u), (uint8_t)((name.size() + 1u) >> 8) };
+      t = cat(t, name); t.push_back(rr);
+      t.push_back((uint8_t)rdata.size()); t.push_back((uint8_t)(rdata.size() >> 8)); t.push_back(0); t.push_back(0);
+      return cat(t, rdata);
+    };
+    B ptr_rd; lbl(ptr_rd, inst);
+    B srv_rd = { 0x00, 0x00, 0x00, 0x00, 0x22, 0x42 }; lbl(srv_rd, host); srv_rd.push_back(0xc0); srv_rd.push_back(0x0c);
+    const B a_ptr = air(B{ 0xc0, 0x07 }, 0x0c, ptr_rd), a_srv = air(on_inst, 0x21, srv_rd), a_txt = air(on_inst, 0x10, v_txt);
+    want = cat(cat(cat(want, a_ptr), a_srv), a_txt);
+    CHECK(a_ptr.size() == 25u && a_ptr[1] == 0x16u && a_srv[1] == 0x43u && a_txt[1] == 0x23u);
+    CHECK(d2.last_service_tlvs == want);
+
+    // A malformed record (fragment offset set) is stored but never sent; the others are unaffected.
+    B r_bad = r_ptr; r_bad[5u + 14u + 2u] = 1u; /* fragment offset low byte */
+    CHECK(svc(r_bad, 0) == 0);
+    CHECK(d2.last_service_tlvs.size() == want.size() && memcmp(d2.last_service_tlvs.data() + 15, want.data() + 15, want.size() - 15u) == 0);
+    CHECK(d2.last_service_tlvs[6] == 0x06u); /* SUI 6 */
+    CHECK(svc(r_bad, 1) == 0);
+
+    // Delete the TXT record: it leaves the air, SUI goes up.
+    CHECK(svc(r_txt, 1) == 0);
+    CHECK(d2.last_service_tlvs.size() == want.size() - a_txt.size() && d2.last_service_tlvs[6] == 0x08u);
+    CHECK(memcmp(d2.last_service_tlvs.data() + d2.last_service_tlvs.size() - a_srv.size(), a_srv.data(), a_srv.size()) == 0);
+
+    // IOCTL 119 sets the SUI; the next 0x02 IOCTL adds one; the SSTH still comes from the records.
+    uint8_t p119[44] = {};
+    const uint32_t v1 = 1u; const uint16_t sui = 0x1255u; const uint32_t mask = 0x5u;
+    memcpy(p119, &v1, 4); memcpy(p119 + 4, &sui, 2); memcpy(p119 + 8, &mask, 4);
+    uint32_t l119 = 44u; int32_t v119 = 0;
+    CHECK(sheng_awdl_handle_ioctl(&s2, &o2, &err, 1, SHENG_A80211_AWDL_SERVICE_PARAMS, &v119, &l119, p119, 44u) == 0);
+    CHECK(d2.last_service_tlvs[6] == 0x55u && d2.last_service_tlvs[7] == 0x12u);
+    CHECK(svc(r_txt, 0) == 0);
+    CHECK(d2.last_service_tlvs[6] == 0x56u && d2.last_service_tlvs[7] == 0x12u);
+    CHECK(d2.last_service_tlvs[8] == 0x28u && d2.last_service_tlvs[10] == 0x08u && d2.last_service_tlvs[12] == 0x01u);
+
+    // Flush everything (delete with no data) and clear IOCTL 119: nothing is sent.
+    CHECK(svc(B(), 1) == 0);
+    CHECK(s2.active_service_count == 0u);
+    memset(p119 + 4, 0, 40);
+    CHECK(sheng_awdl_handle_ioctl(&s2, &o2, &err, 1, SHENG_A80211_AWDL_SERVICE_PARAMS, &v119, &l119, p119, 44u) == 0);
+    CHECK(d2.last_service_tlvs.empty());
   }
 
   printf("PASS: check-wifi-awdl-host (%d checks, sleep-ack=%lld ms)\n", g_checks, (long long)elapsed_ms);

@@ -65,6 +65,7 @@ static const uint8_t kShengAwdlBssid[6] SHENG_AWDL_DC = { 0x00u, 0x25u, 0x00u, 0
 #define SHENG_AWDL_TRAFFIC_SLOTS            16u
 #define SHENG_AWDL_TRAFFIC_NAME_MAX         48u
 #define SHENG_AWDL_SERVICE_TLVS_MAX         2048u
+#define SHENG_AWDL_SVC_EXPAND_MAX           0x1ffu /* name/rdata expansion cap (putAsNameD2Dv1, compressAwdl) */
 #define SHENG_AWDL_SYNC_TEMPLATE_MAX        512u
 #define SHENG_AWDL_ADVERTISERS_MAX          8u
 
@@ -480,6 +481,9 @@ struct sheng_awdl_ioctl_state {
   uint8_t service_tlvs_scratch[SHENG_AWDL_SERVICE_TLVS_MAX];
   uint16_t service_params_len;
   uint8_t service_params[SHENG_AWDL_SERVICE_PARAMS_BYTES];
+  uint16_t service_sui;  /* 0x06 SUI: IOCTL 119 sets it, each local 0x02 IOCTL 120 adds one (updateLocalRequests) */
+  uint8_t svc_name[SHENG_AWDL_SVC_EXPAND_MAX];   /* expanded record name (on-air encoding scratch) */
+  uint8_t svc_value[SHENG_AWDL_SVC_EXPAND_MAX];  /* expanded PTR/SRV target (on-air encoding scratch) */
   uint8_t advertisers[SHENG_AWDL_ADVERTISERS_MAX][6];
   uint8_t advertiser_used[SHENG_AWDL_ADVERTISERS_MAX];
   uint16_t peer_traffic_len;
@@ -694,6 +698,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_clear_traffic_and_services(str
     st->service_tlvs_len = 0u;
     st->active_service_count = 0u;
     st->service_params_len = 0u;
+    st->service_sui = 0u;
     if (ops && ops->set_service_tlvs) (void)ops->set_service_tlvs(ops->ctx, NULL, 0u);
   }
 }
@@ -756,83 +761,308 @@ static inline uint32_t sheng_awdl_count_tlvs(const uint8_t *buf, size_t len) {
   return count;
 }
 
-/* Encode 26C5035r IOCTL 119 (apple80211_service_parameters: +0x04 sui u16,
- * +0x08 bitmask u32, +0x0c values[32]) into the exact wire 0x06 ServiceParams
- * TLV (buildServiceParamTlv: 12..44 B). Returns encoded length or 0 if unset. */
-static inline SHENG_AWDL_NOINLINE size_t sheng_awdl_encode_service_params_tlv(
-    const struct sheng_awdl_ioctl_state *st, uint8_t out[44], uint32_t *out_bitmask) {
-  if (!st || !out || st->service_params_len < 12u) return 0u;
-  uint16_t sui = 0u;
-  uint32_t bitmask = 0u;
-  memcpy(&sui, st->service_params + 4u, 2u);
-  memcpy(&bitmask, st->service_params + 8u, 4u);
-  if (out_bitmask) *out_bitmask = bitmask;
-  size_t avail_vals = st->service_params_len > 12u ? (size_t)(st->service_params_len - 12u) : 0u;
-  if (avail_vals > 32u) avail_vals = 32u;
+/* ---- On-air service records (26C5035r IO80211ServiceRequestDescriptor / IO80211AWDLPeerManager) ----
+ * wifip2pd hands IOCTL 120 0x02 records as keyLen u16 | key | valLen u16 | fragOff u16 (0) | value, where
+ * key = name | 00 | rrtype | 01 and names use the D2D two-byte codes (_v1_labels). The kernel never sends that:
+ * initWithUserAddress expands the codes (putAsNameD2Dv1), compressAwdl re-compresses with the AWDL dictionary
+ * (_awdl_labels: first match in table order, stop at the first 00) and copyData writes
+ *   02 | len | nameLen u16 (n + 1) | name (n, no terminator) | rrtype | rdlen u16 | 00 00 | rdata.
+ * PTR rdata and SRV targets (after priority/weight/port) are re-compressed the same way; other rdata is copied.
+ * buildServiceResponseTlvs sends PTRs, then SRVs, then TXTs, only for names containing airplay/raop/airdrop
+ * (validRecordForBonjourOffload); an ip6.arpa PTR is kept apart and sent as the ARPA TLV (0x10: 03 | rdata);
+ * 0x01 records never go on air. buildServiceParamTlv sends the SUI and the SSTH bitmap that updateSSTH builds
+ * from the CRC-8 (poly 0x07, init 0) of every queued 0x02 record's expanded name. The Mac's wifip2pd rejects a
+ * whole frame whose 0x02 is in any other layout. */
+struct sheng_awdl_svc_label {
+  uint16_t code;
+  uint8_t len;
+  const uint8_t *bytes;
+};
 
-  out[0] = 0x06u;
-  out[3] = 0u;
-  out[4] = 0u;
-  out[5] = 0u;
-  out[6] = (uint8_t)(sui & 0xffu);
-  out[7] = (uint8_t)((sui >> 8) & 0xffu);
-  out[8] = (uint8_t)(bitmask & 0xffu);
-  out[9] = (uint8_t)((bitmask >> 8) & 0xffu);
-  out[10] = (uint8_t)((bitmask >> 16) & 0xffu);
-  out[11] = (uint8_t)((bitmask >> 24) & 0xffu);
-  size_t nvals = 0u;
-  for (unsigned i = 0u; i < 32u; i++) {
-    if ((bitmask >> i) & 1u) {
-      out[12u + nvals++] = (i < avail_vals) ? st->service_params[12u + i] : 0u;
-    }
-  }
-  uint16_t vlen = (uint16_t)(9u + nvals);
-  out[1] = (uint8_t)(vlen & 0xffu);
-  out[2] = (uint8_t)((vlen >> 8) & 0xffu);
-  return 12u + nvals;
+static const uint8_t kShengAwdlLblAirplayTcp[] SHENG_AWDL_DC = {8, '_', 'a', 'i', 'r', 'p', 'l', 'a', 'y', 4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblAirplayUdp[] SHENG_AWDL_DC = {8, '_', 'a', 'i', 'r', 'p', 'l', 'a', 'y', 4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblRaopTcp[] SHENG_AWDL_DC = {5, '_', 'r', 'a', 'o', 'p', 4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblRaopUdp[] SHENG_AWDL_DC = {5, '_', 'r', 'a', 'o', 'p', 4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblAirdropTcp[] SHENG_AWDL_DC = {8, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblAirdropUdp[] SHENG_AWDL_DC = {8, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblTcpLocal[] SHENG_AWDL_DC = {4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblUdpLocal[] SHENG_AWDL_DC = {4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblLocal[] SHENG_AWDL_DC = {5, 'l', 'o', 'c', 'a', 'l'};
+static const uint8_t kShengAwdlLblIp6Arpa[] SHENG_AWDL_DC = {3, 'i', 'p', '6', 4, 'a', 'r', 'p', 'a'};
+static const uint8_t kShengAwdlLblIp4Arpa[] SHENG_AWDL_DC = {3, 'i', 'p', '4', 4, 'a', 'r', 'p', 'a'};
+
+/* _awdl_labels: the 14 on-air dictionary entries, in table order (the first match wins). */
+static const struct sheng_awdl_svc_label kShengAwdlAirLabels[] SHENG_AWDL_DC = {
+  {0xc001u, 20u, kShengAwdlLblAirplayTcp}, {0xc002u, 20u, kShengAwdlLblAirplayUdp}, {0xc003u, 9u, kShengAwdlLblAirplayTcp},
+  {0xc004u, 17u, kShengAwdlLblRaopTcp},    {0xc005u, 17u, kShengAwdlLblRaopUdp},    {0xc006u, 6u, kShengAwdlLblRaopTcp},
+  {0xc007u, 20u, kShengAwdlLblAirdropTcp}, {0xc008u, 20u, kShengAwdlLblAirdropUdp}, {0xc009u, 9u, kShengAwdlLblAirdropTcp},
+  {0xc00au, 11u, kShengAwdlLblTcpLocal},   {0xc00bu, 11u, kShengAwdlLblUdpLocal},   {0xc00cu, 6u, kShengAwdlLblLocal},
+  {0xc00du, 9u, kShengAwdlLblIp6Arpa},     {0xc00eu, 9u, kShengAwdlLblIp4Arpa},
+};
+/* _v1_labels: wifip2pd's D2D codes. 0xc027 points back at the record name and expands to nothing. */
+static const struct sheng_awdl_svc_label kShengAwdlD2dLabels[] SHENG_AWDL_DC = {
+  {0xc027u, 0u, kShengAwdlLblLocal}, {0xc00cu, 11u, kShengAwdlLblTcpLocal},
+  {0xc01cu, 11u, kShengAwdlLblUdpLocal}, {0xc011u, 6u, kShengAwdlLblLocal},
+};
+
+#define SHENG_AWDL_RR_PTR 0x0cu
+#define SHENG_AWDL_RR_TXT 0x10u
+#define SHENG_AWDL_RR_SRV 0x21u
+
+struct sheng_awdl_svc_rec {
+  const uint8_t *name; /* key without rrtype | 01: the name and its 00 */
+  size_t name_len;
+  const uint8_t *value;
+  size_t value_len;
+  uint8_t rr;
+};
+
+/* initWithUserAddress checks on one IOCTL 120 0x02 TLV value. Returns 0 if usable. */
+static inline int sheng_awdl_svc_parse(const uint8_t *v, size_t len, struct sheng_awdl_svc_rec *r) {
+  if (len < 3u) return -1;
+  const size_t kl = (size_t)v[0] | ((size_t)v[1] << 8);
+  if (kl <= 2u || kl > 0x200u || kl + 6u >= len) return -1;
+  const size_t vl = (size_t)v[2u + kl] | ((size_t)v[3u + kl] << 8);
+  const size_t frag = (size_t)v[4u + kl] | ((size_t)v[5u + kl] << 8);
+  if (frag != 0u || vl == 0u || kl + vl + 6u > len) return -1;
+  r->name = v + 2u;
+  r->name_len = kl - 2u;
+  r->rr = v[2u + kl - 2u];
+  r->value = v + 6u + kl;
+  r->value_len = vl;
+  if (r->rr == SHENG_AWDL_RR_PTR && vl >= 0x1f5u) return -1;
+  if (r->rr == SHENG_AWDL_RR_SRV && (vl <= 5u || vl >= 0x1f5u)) return -1;
+  return 0;
 }
 
-static inline int sheng_awdl_tlvs_has_type(const uint8_t *buf, size_t len, uint8_t target) {
-  size_t off = 0u;
-  while (off + 3u <= len) {
-    uint8_t tt = buf[off];
-    uint16_t tl = (uint16_t)((uint16_t)buf[off + 1u] | ((uint16_t)buf[off + 2u] << 8));
-    if (off + 3u + tl > len) break;
-    if (tt == target) return 1;
-    off += 3u + tl;
+/* putAsNameD2Dv1: substitute the D2D codes and end with a 00. Returns the length, 0 on overflow or empty. */
+static inline size_t sheng_awdl_svc_expand(const uint8_t *in, size_t n, uint8_t *out) {
+  size_t o = 0u;
+  for (size_t i = 0u; i < n;) {
+    const struct sheng_awdl_svc_label *hit = NULL;
+    if (in[i] == 0xc0u && i + 1u < n) {
+      for (size_t k = 0u; k < sizeof(kShengAwdlD2dLabels) / sizeof(kShengAwdlD2dLabels[0]); k++) {
+        if (in[i + 1u] == (uint8_t)(kShengAwdlD2dLabels[k].code & 0xffu)) {
+          hit = &kShengAwdlD2dLabels[k];
+          break;
+        }
+      }
+    }
+    if (hit) {
+      if (o + hit->len >= SHENG_AWDL_SVC_EXPAND_MAX) return 0u;
+      memcpy(out + o, hit->bytes, hit->len);
+      o += hit->len;
+      i += 2u;
+    } else {
+      if (o + 1u >= SHENG_AWDL_SVC_EXPAND_MAX) return 0u;
+      out[o++] = in[i++];
+    }
+  }
+  if (o > 0u && out[o - 1u] != 0u) out[o++] = 0u;
+  return o;
+}
+
+/* compressAwdl, minus its whole-name match (which writes 0xc000, fatal to wifip2pd; D2D input never hits it).
+ * Returns the length written to out (at most cap), 0 if nothing or it does not fit. */
+static inline size_t sheng_awdl_svc_compress(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
+  size_t o = 0u;
+  for (size_t i = 0u; i < n && in[i] != 0u;) {
+    const struct sheng_awdl_svc_label *hit = NULL;
+    for (size_t k = 0u; k < sizeof(kShengAwdlAirLabels) / sizeof(kShengAwdlAirLabels[0]); k++) {
+      const struct sheng_awdl_svc_label *e = &kShengAwdlAirLabels[k];
+      if (e->len <= n - i && memcmp(in + i, e->bytes, e->len) == 0) {
+        hit = e;
+        break;
+      }
+    }
+    if (hit) {
+      if (o + 2u > cap) return 0u;
+      out[o++] = (uint8_t)(hit->code >> 8);
+      out[o++] = (uint8_t)(hit->code & 0xffu);
+      i += hit->len;
+    } else {
+      if (o + 1u > cap) return 0u;
+      out[o++] = in[i++];
+    }
+    if (o > SHENG_AWDL_SVC_EXPAND_MAX) return 0u;
+  }
+  return o;
+}
+
+/* IO80211ServiceRequestDescriptor::hasString: the needle at any offset before the name's last byte. */
+static inline int sheng_awdl_svc_has(const uint8_t *s, size_t n, const char *needle, size_t k) {
+  for (size_t i = 0u; i + k < n; i++) {
+    if (memcmp(s + i, needle, k) == 0) return 1;
   }
   return 0;
 }
 
-/* Combine IOCTL 119 0x06 ServiceParams TLV + IOCTL 120 0x01/0x02 Service TLVs
- * in st->service_tlvs_scratch (zero kernel stack usage) and push to Ath12kWifi. */
+static inline uint8_t sheng_awdl_svc_crc8(const uint8_t *p, size_t n) {
+  uint8_t c = 0u;
+  for (size_t i = 0u; i < n; i++) {
+    c ^= p[i];
+    for (int b = 0; b < 8; b++) c = (uint8_t)((c & 0x80u) ? ((c << 1) ^ 0x07u) : (c << 1));
+  }
+  return c;
+}
+
+enum { SHENG_AWDL_SVC_SKIP = 0, SHENG_AWDL_SVC_ARPA = 1, SHENG_AWDL_SVC_QUEUED = 2 };
+
+/* Expand a stored TLV's name into st->svc_name and classify it: not a usable 0x02 record, the ip6.arpa PTR, or
+ * a queued record (counted in the SSTH). */
+static inline int sheng_awdl_svc_classify(struct sheng_awdl_ioctl_state *st, const uint8_t *tlv,
+                                          struct sheng_awdl_svc_rec *r, size_t *name_len) {
+  const size_t vl = (size_t)tlv[1] | ((size_t)tlv[2] << 8);
+  if (tlv[0] != 0x02u || sheng_awdl_svc_parse(tlv + 3u, vl, r) != 0) return SHENG_AWDL_SVC_SKIP;
+  *name_len = sheng_awdl_svc_expand(r->name, r->name_len, st->svc_name);
+  if (*name_len == 0u) return SHENG_AWDL_SVC_SKIP;
+  if (r->rr == SHENG_AWDL_RR_PTR && sheng_awdl_svc_has(st->svc_name, *name_len, "ip6", 3u) &&
+      sheng_awdl_svc_has(st->svc_name, *name_len, "arpa", 4u)) {
+    return SHENG_AWDL_SVC_ARPA;
+  }
+  return SHENG_AWDL_SVC_QUEUED;
+}
+
+/* Write a PTR target or SRV target (D2D-coded) re-compressed at out. Returns the length, 0 on failure. */
+static inline size_t sheng_awdl_svc_target(struct sheng_awdl_ioctl_state *st, const uint8_t *in, size_t n,
+                                           uint8_t *out, size_t cap) {
+  const size_t el = sheng_awdl_svc_expand(in, n, st->svc_value);
+  return el ? sheng_awdl_svc_compress(st->svc_value, el, out, cap) : 0u;
+}
+
+/* copyData: one on-air 0x02 record at out (st->svc_name already holds the expanded name). Returns the TLV
+ * length, 0 if it does not fit (buildServiceResponseTlvs skips such a record). */
+static inline size_t sheng_awdl_svc_emit(struct sheng_awdl_ioctl_state *st, const struct sheng_awdl_svc_rec *r,
+                                         size_t name_len, uint8_t *out, size_t cap) {
+  if (cap < 10u) return 0u;
+  const size_t n = sheng_awdl_svc_compress(st->svc_name, name_len, out + 5u, cap - 10u);
+  if (n == 0u) return 0u;
+  uint8_t *rd = out + 10u + n;
+  const size_t rd_cap = cap - 10u - n;
+  size_t v = 0u;
+  if (r->rr == SHENG_AWDL_RR_PTR) {
+    v = sheng_awdl_svc_target(st, r->value, r->value_len, rd, rd_cap);
+  } else if (r->rr == SHENG_AWDL_RR_SRV) {
+    if (rd_cap < 6u) return 0u;
+    memcpy(rd, r->value, 6u); /* priority, weight, port: unchanged */
+    const size_t t = sheng_awdl_svc_target(st, r->value + 6u, r->value_len - 6u, rd + 6u, rd_cap - 6u);
+    v = t ? 6u + t : 0u;
+  } else if (r->value_len <= rd_cap) {
+    memcpy(rd, r->value, r->value_len);
+    v = r->value_len;
+  }
+  if (v == 0u) return 0u;
+  const size_t tl = n + v + 7u;
+  out[0] = 0x02u;
+  out[1] = (uint8_t)(tl & 0xffu);
+  out[2] = (uint8_t)(tl >> 8);
+  out[3] = (uint8_t)((n + 1u) & 0xffu);
+  out[4] = (uint8_t)((n + 1u) >> 8);
+  out[5u + n] = r->rr;
+  out[6u + n] = (uint8_t)(v & 0xffu);
+  out[7u + n] = (uint8_t)(v >> 8);
+  out[8u + n] = 0u;
+  out[9u + n] = 0u;
+  return 3u + tl;
+}
+
+/* Build what goes on air from the stored IOCTL 119/120 state, in st->service_tlvs_scratch (no kernel stack
+ * buffers), and push it to Ath12kWifi: 0x06, then 0x10 (if an ip6.arpa PTR is stored), then the 0x02 records.
+ * The driver takes the 0x10 host for its own ARPA TLV. */
 static inline SHENG_AWDL_NOINLINE void sheng_awdl_push_service_tlvs(
     struct sheng_awdl_ioctl_state *st, const struct sheng_awdl_ops *ops) {
   if (!st || !ops || !ops->set_service_tlvs) return;
-  size_t total = 0u;
-  uint8_t sp_tlv[44];
-  uint32_t sp_mask = 0u;
-  size_t sp_len = sheng_awdl_encode_service_params_tlv(st, sp_tlv, &sp_mask);
-  int include_sp = (sp_len > 0u &&
-                    (sp_mask != 0u || st->service_tlvs_len > 0u) &&
-                    !sheng_awdl_tlvs_has_type(st->service_tlvs, st->service_tlvs_len, 0x06u));
-  if (include_sp && total + sp_len <= sizeof(st->service_tlvs_scratch)) {
-    memcpy(st->service_tlvs_scratch + total, sp_tlv, sp_len);
-    total += sp_len;
-  }
-  size_t cur = 0u;
-  while (cur + 3u <= st->service_tlvs_len) {
-    uint16_t clen = (uint16_t)((uint16_t)st->service_tlvs[cur + 1u] |
-                               ((uint16_t)st->service_tlvs[cur + 2u] << 8));
-    size_t rlen = 3u + (size_t)clen;
-    if (cur + rlen > st->service_tlvs_len) break;
-    if (total + rlen <= sizeof(st->service_tlvs_scratch)) {
-      memcpy(st->service_tlvs_scratch + total, st->service_tlvs + cur, rlen);
-      total += rlen;
+  uint8_t *out = st->service_tlvs_scratch;
+  const size_t cap = sizeof(st->service_tlvs_scratch);
+  struct sheng_awdl_svc_rec r;
+  size_t name_len = 0u;
+
+  /* Pass 1: SSTH bitmap of the queued records, and the last ip6.arpa PTR. */
+  uint8_t ssth[32];
+  memset(ssth, 0, sizeof(ssth));
+  int queued = 0;
+  size_t arpa_off = (size_t)-1;
+  for (size_t cur = 0u; cur + 3u <= st->service_tlvs_len;) {
+    const size_t rl = 3u + ((size_t)st->service_tlvs[cur + 1u] | ((size_t)st->service_tlvs[cur + 2u] << 8));
+    if (cur + rl > st->service_tlvs_len) break;
+    const int kind = sheng_awdl_svc_classify(st, st->service_tlvs + cur, &r, &name_len);
+    if (kind == SHENG_AWDL_SVC_ARPA) {
+      arpa_off = cur;
+    } else if (kind == SHENG_AWDL_SVC_QUEUED) {
+      const uint8_t h = sheng_awdl_svc_crc8(st->svc_name, name_len);
+      ssth[h >> 3] = (uint8_t)(ssth[h >> 3] | (1u << (h & 7u)));
+      queued = 1;
     }
-    cur += rlen;
+    cur += rl;
   }
-  (void)ops->set_service_tlvs(ops->ctx, total ? st->service_tlvs_scratch : NULL, total);
+
+  /* 0x06: 06 | len | flags 00 | 00 00 | SUI | byte map u32 | the non-zero SSTH bytes. Without queued records
+   * the bitmap is IOCTL 119's. */
+  uint32_t map = 0u;
+  const uint8_t *vals = ssth;
+  if (!queued && st->service_params_len >= 12u) {
+    memcpy(&map, st->service_params + 8u, 4u);
+    vals = st->service_params + 12u;
+  } else {
+    for (unsigned i = 0u; i < 32u; i++) {
+      if (ssth[i]) map |= 1u << i;
+    }
+  }
+  size_t total = 0u;
+  if (queued || arpa_off != (size_t)-1 || map != 0u) {
+    size_t nv = 0u;
+    for (unsigned i = 0u; i < 32u; i++) {
+      if ((map >> i) & 1u) {
+        const size_t avail = queued ? 32u : (st->service_params_len > 12u ? st->service_params_len - 12u : 0u);
+        out[12u + nv++] = i < avail ? vals[i] : 0u;
+      }
+    }
+    out[0] = 0x06u;
+    out[1] = (uint8_t)(9u + nv);
+    out[2] = 0u;
+    out[3] = 0u;
+    out[4] = 0u;
+    out[5] = 0u;
+    out[6] = (uint8_t)(st->service_sui & 0xffu);
+    out[7] = (uint8_t)(st->service_sui >> 8);
+    out[8] = (uint8_t)(map & 0xffu);
+    out[9] = (uint8_t)((map >> 8) & 0xffu);
+    out[10] = (uint8_t)((map >> 16) & 0xffu);
+    out[11] = (uint8_t)(map >> 24);
+    total = 12u + nv;
+  }
+
+  /* 0x10: 03 | the ip6.arpa PTR's target, re-compressed. */
+  if (arpa_off != (size_t)-1 &&
+      sheng_awdl_svc_classify(st, st->service_tlvs + arpa_off, &r, &name_len) == SHENG_AWDL_SVC_ARPA &&
+      total + 4u < cap) {
+    const size_t t = sheng_awdl_svc_target(st, r.value, r.value_len, out + total + 4u, cap - total - 4u);
+    if (t > 0u) {
+      out[total] = 0x10u;
+      out[total + 1u] = (uint8_t)((t + 1u) & 0xffu);
+      out[total + 2u] = (uint8_t)((t + 1u) >> 8);
+      out[total + 3u] = 0x03u;
+      total += 4u + t;
+    }
+  }
+
+  /* 0x02: PTRs, then SRVs, then TXTs, airplay/raop/airdrop names only. */
+  static const uint8_t kPasses[3] SHENG_AWDL_DC = {SHENG_AWDL_RR_PTR, SHENG_AWDL_RR_SRV, SHENG_AWDL_RR_TXT};
+  for (unsigned p = 0u; p < 3u; p++) {
+    for (size_t cur = 0u; cur + 3u <= st->service_tlvs_len;) {
+      const size_t rl = 3u + ((size_t)st->service_tlvs[cur + 1u] | ((size_t)st->service_tlvs[cur + 2u] << 8));
+      if (cur + rl > st->service_tlvs_len) break;
+      if (sheng_awdl_svc_classify(st, st->service_tlvs + cur, &r, &name_len) == SHENG_AWDL_SVC_QUEUED &&
+          r.rr == kPasses[p] &&
+          (sheng_awdl_svc_has(st->svc_name, name_len, "airplay", 7u) ||
+           sheng_awdl_svc_has(st->svc_name, name_len, "raop", 4u) ||
+           sheng_awdl_svc_has(st->svc_name, name_len, "airdrop", 7u))) {
+        total += sheng_awdl_svc_emit(st, &r, name_len, out + total, cap - total);
+      }
+      cur += rl;
+    }
+  }
+  (void)ops->set_service_tlvs(ops->ctx, total ? out : NULL, total);
 }
 
 /* Add or remove raw [u8 type, u16le len, val[len]] service TLVs in st->service_tlvs
@@ -1290,6 +1520,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
       size_t take = len < sizeof(st->service_params) ? len : sizeof(st->service_params);
       memcpy(st->service_params, buf, take);
       st->service_params_len = (uint16_t)take;
+      if (take >= 6u) st->service_sui = (uint16_t)((uint16_t)buf[4] | ((uint16_t)buf[5] << 8));
       sheng_awdl_push_service_tlvs(st, ops);
       if (ops->wake_worker) ops->wake_worker(ops->ctx);
       return 0;
@@ -1311,6 +1542,13 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
 
       if (is_local || is_delete) {
         sheng_awdl_service_tlvs_apply(st, tlv_data, data_len, is_delete);
+        /* updateLocalRequests: the SUI goes up for every 0x02 add or delete (and a flush). */
+        int has_response = (is_delete && data_len == 0u);
+        for (size_t o = 0u; o + 3u <= data_len;) {
+          if (tlv_data[o] == 0x02u) has_response = 1;
+          o += 3u + ((size_t)tlv_data[o + 1u] | ((size_t)tlv_data[o + 2u] << 8));
+        }
+        if (has_response) st->service_sui++;
         sheng_awdl_push_service_tlvs(st, ops);
       }
       sheng_awdl_sync_hardware(st, ops);
