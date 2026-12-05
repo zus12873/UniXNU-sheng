@@ -48,6 +48,7 @@ static const uint8_t kShengAwdlBssid[6] SHENG_AWDL_DC = { 0x00u, 0x25u, 0x00u, 0
 #define SHENG_AWDL_SERVICE_PARAMS_BYTES     44u  /* 0x2c: apple80211_awdl_service_params */
 #define SHENG_AWDL_ADVERTISER_BYTES         44u  /* 0x2c: awdl_peer_advert_add */
 #define SHENG_AWDL_PEER_SVC_REQ_HDR_BYTES   20u  /* 0x14: apple80211_peer_service_request header */
+#define SHENG_AWDL_PPP_DONE_BYTES           12u  /* apple80211_awdl_ppp_done: u32, peer ether_addr at +4, 2 B pad */
 #define SHENG_AWDL_ACT_FRM_HDR_BYTES        0x48u /* 72 B: apple80211_act_frm_hdr (event 0x30) */
 #define SHENG_AWDL_AF_RX_MAX_BODY           (SHENG_AWDL_IOUC_MAX_PAYLOAD - SHENG_AWDL_ACT_FRM_HDR_BYTES)
 #define SHENG_AWDL_PEER_TRAFFIC_BYTES       184u /* 0xb8: apple80211_awdl_peer_traffic_registration */
@@ -499,7 +500,134 @@ struct sheng_awdl_ops {
   int (*tx_action)(void *ctx, const uint8_t *dst_mac, uint32_t freq_mhz,
                    const uint8_t *action_body, size_t len);
   int (*set_service_tlvs)(void *ctx, const uint8_t *tlvs, size_t len);
+  /* APPLE80211_IOC_POST_PRESENCE_DONE: wifip2pd has posted this peer (see struct sheng_awdl_nodes). */
+  void (*presence_done)(void *ctx, const uint8_t mac[6]);
 };
+
+/* ---- IPv6 neighbours on awdl0 ----
+ * awdl0 carries IFEF_IPV6_ND6ALT, so XNU sends no neighbour solicitation and drops advertisements there
+ * (bsd/netinet6/nd6_nbr.c): a peer's fe80:: address only becomes reachable once the driver calls
+ * ifnet_notice_node_presence, and packets to it wait in the neighbour entry until then.
+ * wifip2pd reports every peer it has posted with APPLE80211_IOC_POST_PRESENCE_DONE (415). Such a peer is announced
+ * to the stack, withdrawn while the driver's peer table no longer lists it (only after the table has listed it once),
+ * announced again when it comes back, and forgotten when AWDL goes down or the system sleeps.
+ * Pure state: the caller takes the events and calls the KPIs outside its locks. */
+#define SHENG_AWDL_MAX_NODES       16u
+#define SHENG_AWDL_MAX_NODE_EVENTS 32u
+enum { SHENG_AWDL_NODE_PRESENT = 1, SHENG_AWDL_NODE_ABSENT = 2 };
+
+struct sheng_awdl_node_event {
+  uint8_t kind; /* SHENG_AWDL_NODE_* */
+  uint8_t mac[6];
+  int8_t rssi;
+};
+
+struct sheng_awdl_node {
+  uint8_t in_use;
+  uint8_t announced; /* presence currently given to the stack */
+  uint8_t seen;      /* listed by the driver since wifip2pd posted it */
+  int8_t rssi;
+  uint8_t mac[6];
+  uint32_t serial;   /* posting order: the oldest entry is replaced when the table is full */
+};
+
+struct sheng_awdl_nodes {
+  struct sheng_awdl_node node[SHENG_AWDL_MAX_NODES];
+  struct sheng_awdl_node_event events[SHENG_AWDL_MAX_NODE_EVENTS];
+  uint32_t event_count;
+  uint32_t event_drops;
+  uint32_t serial;
+};
+
+static inline void sheng_awdl_nodes_init(struct sheng_awdl_nodes *n) {
+  if (n) memset(n, 0, sizeof(*n));
+}
+
+static inline void sheng_awdl_nodes_push(struct sheng_awdl_nodes *n, uint8_t kind, const uint8_t mac[6], int8_t rssi) {
+  if (n->event_count >= SHENG_AWDL_MAX_NODE_EVENTS) {
+    n->event_drops++;
+    return;
+  }
+  struct sheng_awdl_node_event *e = &n->events[n->event_count++];
+  e->kind = kind;
+  memcpy(e->mac, mac, 6);
+  e->rssi = rssi;
+}
+
+static inline void sheng_awdl_nodes_clear(struct sheng_awdl_nodes *n) {
+  if (!n) return;
+  for (size_t i = 0; i < SHENG_AWDL_MAX_NODES; i++) {
+    struct sheng_awdl_node *e = &n->node[i];
+    if (e->in_use && e->announced) sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_ABSENT, e->mac, e->rssi);
+    memset(e, 0, sizeof(*e));
+  }
+}
+
+static inline void sheng_awdl_nodes_ppp_done(struct sheng_awdl_nodes *n, const uint8_t mac[6]) {
+  if (!n || !mac) return;
+  struct sheng_awdl_node *e = NULL;
+  for (size_t i = 0; i < SHENG_AWDL_MAX_NODES && !e; i++) {
+    if (n->node[i].in_use && memcmp(n->node[i].mac, mac, 6) == 0) e = &n->node[i];
+  }
+  if (!e) {
+    for (size_t i = 0; i < SHENG_AWDL_MAX_NODES && !e; i++) {
+      if (!n->node[i].in_use) e = &n->node[i];
+    }
+    if (!e) {
+      e = &n->node[0];
+      for (size_t i = 1; i < SHENG_AWDL_MAX_NODES; i++) {
+        if (n->node[i].serial < e->serial) e = &n->node[i];
+      }
+      if (e->announced) sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_ABSENT, e->mac, e->rssi);
+    }
+    memset(e, 0, sizeof(*e));
+    e->in_use = 1u;
+    memcpy(e->mac, mac, 6);
+    e->serial = ++n->serial;
+  }
+  if (!e->announced) {
+    e->announced = 1u;
+    sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_PRESENT, e->mac, e->rssi);
+  }
+}
+
+static inline void sheng_awdl_nodes_update(struct sheng_awdl_nodes *n, const struct nw_wifi_awdl_status *s) {
+  if (!n) return;
+  if (!s || !s->enabled) {
+    sheng_awdl_nodes_clear(n);
+    return;
+  }
+  const size_t count = s->peer_count < NW_WIFI_AWDL_MAX_PEERS ? s->peer_count : NW_WIFI_AWDL_MAX_PEERS;
+  for (size_t i = 0; i < SHENG_AWDL_MAX_NODES; i++) {
+    struct sheng_awdl_node *e = &n->node[i];
+    if (!e->in_use) continue;
+    const struct nw_wifi_awdl_peer_info *listed = NULL;
+    for (size_t j = 0; j < count && !listed; j++) {
+      if (memcmp(s->peers[j].mac, e->mac, 6) == 0) listed = &s->peers[j];
+    }
+    if (listed) {
+      e->rssi = listed->rssi_dbm;
+      e->seen = 1u;
+      if (!e->announced) {
+        e->announced = 1u;
+        sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_PRESENT, e->mac, e->rssi);
+      }
+    } else if (e->seen && e->announced) {
+      e->announced = 0u;
+      sheng_awdl_nodes_push(n, SHENG_AWDL_NODE_ABSENT, e->mac, e->rssi);
+    }
+  }
+}
+
+static inline uint32_t sheng_awdl_nodes_take_events(struct sheng_awdl_nodes *n, struct sheng_awdl_node_event *out,
+                                                    uint32_t cap) {
+  if (!n || !out || cap == 0u) return 0u;
+  const uint32_t take = n->event_count < cap ? n->event_count : cap;
+  memcpy(out, n->events, take * sizeof(*out));
+  memmove(n->events, n->events + take, (n->event_count - take) * sizeof(*out));
+  n->event_count -= take;
+  return take;
+}
 
 /* Error numbers passed by caller so host (Darwin/Linux) and XNU stay ABI-exact. */
 struct sheng_awdl_errnos {
@@ -937,12 +1065,18 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
     if (req_type >= 300) {
       static const uint16_t kSetHighNoop[] SHENG_AWDL_DC = {
         SHENG_A80211_DISPLAY_STATE, SHENG_A80211_P2P_COEX_PROTECTION,
-        SHENG_A80211_AWDL_PEER_PRESENCE, SHENG_A80211_AWDL_PEER_SVC_NOTIFY,
+        SHENG_A80211_AWDL_PEER_SVC_NOTIFY,
         SHENG_A80211_AWDL_PEER_PARAMS, SHENG_A80211_AWDL_CONFIG,
         SHENG_A80211_AWDL_GATEWAY_MAC, SHENG_A80211_WOW_LPAS_CONFIG,
         SHENG_A80211_AWDL_DYNAMIC_SDB, SHENG_A80211_HAS_BATTERY,
         SHENG_A80211_POWER_STATUS, SHENG_A80211_P2P_STATE,
       };
+      if (req_type == SHENG_A80211_AWDL_PEER_PRESENCE) {
+        /* 26C5035r setPOST_PRESENCE_DONE: exactly 12 B, else EINVAL; the peer address is at +4. */
+        if (!buf || len != SHENG_AWDL_PPP_DONE_BYTES) return err->err_inval;
+        if (ops->presence_done) ops->presence_done(ops->ctx, buf + 4u);
+        return 0;
+      }
       if (req_type == SHENG_A80211_AWDL_OOB_SEC_PAYLOAD) {
         if (buf && len > 0u) (void)sheng_awdl_try_tx_oob_payload(st, ops, buf, len);
         if (ops->wake_worker) ops->wake_worker(ops->ctx);

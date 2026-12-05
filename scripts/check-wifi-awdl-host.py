@@ -49,6 +49,8 @@ struct MockDriver {
   int set_service_tlvs_calls = 0;
   std::vector<uint8_t> last_service_tlvs;
   std::vector<uint32_t> events;
+  int presence_done_calls = 0;
+  uint8_t last_presence_mac[6] = {};
 };
 
 static int m_configure(void *ctx, int enable, uint32_t mode, const uint8_t *mac) {
@@ -110,6 +112,11 @@ static void m_wake(void *ctx) {
   auto *d = static_cast<MockDriver *>(ctx);
   d->wake_calls++;
 }
+static void m_presence_done(void *ctx, const uint8_t mac[6]) {
+  auto *d = static_cast<MockDriver *>(ctx);
+  d->presence_done_calls++;
+  memcpy(d->last_presence_mac, mac, 6);
+}
 
 static int m_tx_action(void *ctx, const uint8_t *dst_mac, uint32_t freq_mhz,
                        const uint8_t *action_body, size_t len) {
@@ -161,7 +168,7 @@ int main() {
   sheng_awdl_state_init(&st, en0_mac);
   const struct sheng_awdl_ops ops = {
     &drv, m_configure, m_set_chanseq, m_status_get, m_country_get,
-    m_sleep_quiesce, m_post_event, m_set_link, m_wake, m_tx_action, m_set_service_tlvs
+    m_sleep_quiesce, m_post_event, m_set_link, m_wake, m_tx_action, m_set_service_tlvs, m_presence_done
   };
   const struct sheng_awdl_errnos err = { EINVAL, EOPNOTSUPP };
 
@@ -950,6 +957,105 @@ int main() {
     CHECK(sheng_awdl_build_af_rx_event(&meta, bad_af, sizeof(bad_af), ev_buf, sizeof(ev_buf), &ev_len) == 0);
     CHECK(sheng_awdl_build_af_rx_event(&meta, af_body, 15u, ev_buf, sizeof(ev_buf), &ev_len) == 0);
     CHECK(sheng_awdl_build_af_rx_event(&meta, af_body, sizeof(af_body), ev_buf, 0x48u + 4u, &ev_len) == 0);
+  }
+
+  // POST_PRESENCE_DONE (415): wifip2pd reports a peer it posted; 26C5035r setPOST_PRESENCE_DONE takes exactly
+  // 12 B (apple80211_awdl_ppp_done) with the peer address at +4 and hands it to the peer manager.
+  {
+    uint8_t ppp[12] = {};
+    const uint8_t peer_a[6] = { 0x3a, 0x0a, 0xb5, 0x01, 0x02, 0x03 };
+    memcpy(ppp + 4, peer_a, 6);
+    int32_t pv = 0;
+    uint32_t plen = sizeof(ppp);
+    const int before = drv.presence_done_calls;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_PRESENCE, &pv, &plen, ppp, sizeof(ppp)) == 0);
+    CHECK(drv.presence_done_calls == before + 1 && memcmp(drv.last_presence_mac, peer_a, 6) == 0);
+    plen = 8u;
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_PRESENCE, &pv, &plen, ppp, sizeof(ppp)) == EINVAL);
+    CHECK(drv.presence_done_calls == before + 1);
+  }
+
+  // Neighbour tracking for the IPv6 stack (awdl0 is IFEF_IPV6_ND6ALT: no NS/NA, so the driver must post node presence).
+  {
+    struct sheng_awdl_nodes nodes;
+    sheng_awdl_nodes_init(&nodes);
+    struct sheng_awdl_node_event evs[SHENG_AWDL_MAX_NODE_EVENTS];
+    const uint8_t a[6] = { 0x3a, 0x0a, 0xb5, 0x00, 0x00, 0x0a };
+    const uint8_t b[6] = { 0x46, 0x34, 0xad, 0x00, 0x00, 0x0b };
+    struct nw_wifi_awdl_status s{};
+    s.enabled = 1u;
+
+    // wifip2pd posts A: one presence; a repeat post adds nothing.
+    sheng_awdl_nodes_ppp_done(&nodes, a);
+    CHECK(sheng_awdl_nodes_take_events(&nodes, evs, SHENG_AWDL_MAX_NODE_EVENTS) == 1u);
+    CHECK(evs[0].kind == SHENG_AWDL_NODE_PRESENT && memcmp(evs[0].mac, a, 6) == 0);
+    sheng_awdl_nodes_ppp_done(&nodes, a);
+    CHECK(sheng_awdl_nodes_take_events(&nodes, evs, SHENG_AWDL_MAX_NODE_EVENTS) == 0u);
+
+    // The driver lists A (with its RSSI): nothing new. A drops out of the driver's table: absence.
+    s.peer_count = 1u;
+    memcpy(s.peers[0].mac, a, 6);
+    s.peers[0].rssi_dbm = -40;
+    sheng_awdl_nodes_update(&nodes, &s);
+    CHECK(sheng_awdl_nodes_take_events(&nodes, evs, SHENG_AWDL_MAX_NODE_EVENTS) == 0u);
+    s.peer_count = 0u;
+    sheng_awdl_nodes_update(&nodes, &s);
+    CHECK(sheng_awdl_nodes_take_events(&nodes, evs, SHENG_AWDL_MAX_NODE_EVENTS) == 1u);
+    CHECK(evs[0].kind == SHENG_AWDL_NODE_ABSENT && memcmp(evs[0].mac, a, 6) == 0);
+    // A comes back: posted again without waiting for wifip2pd, with the driver's RSSI.
+    s.peer_count = 1u;
+    s.peers[0].rssi_dbm = -45;
+    sheng_awdl_nodes_update(&nodes, &s);
+    CHECK(sheng_awdl_nodes_take_events(&nodes, evs, SHENG_AWDL_MAX_NODE_EVENTS) == 1u);
+    CHECK(evs[0].kind == SHENG_AWDL_NODE_PRESENT && memcmp(evs[0].mac, a, 6) == 0 && evs[0].rssi == -45);
+
+    // B was posted but never listed by the driver: no absence for it.
+    sheng_awdl_nodes_ppp_done(&nodes, b);
+    CHECK(sheng_awdl_nodes_take_events(&nodes, evs, SHENG_AWDL_MAX_NODE_EVENTS) == 1u);
+    sheng_awdl_nodes_update(&nodes, &s);
+    CHECK(sheng_awdl_nodes_take_events(&nodes, evs, SHENG_AWDL_MAX_NODE_EVENTS) == 0u);
+
+    // A peer the driver lists but wifip2pd never posted is left alone.
+    struct nw_wifi_awdl_status s2 = s;
+    s2.peer_count = 2u;
+    const uint8_t c[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x0c };
+    memcpy(s2.peers[1].mac, c, 6);
+    sheng_awdl_nodes_update(&nodes, &s2);
+    CHECK(sheng_awdl_nodes_take_events(&nodes, evs, SHENG_AWDL_MAX_NODE_EVENTS) == 0u);
+
+    // AWDL disabled: absence for everything posted, and the approvals are forgotten.
+    struct nw_wifi_awdl_status off{};
+    sheng_awdl_nodes_update(&nodes, &off);
+    CHECK(sheng_awdl_nodes_take_events(&nodes, evs, SHENG_AWDL_MAX_NODE_EVENTS) == 2u);
+    CHECK(evs[0].kind == SHENG_AWDL_NODE_ABSENT && evs[1].kind == SHENG_AWDL_NODE_ABSENT);
+    sheng_awdl_nodes_update(&nodes, &s);
+    CHECK(sheng_awdl_nodes_take_events(&nodes, evs, SHENG_AWDL_MAX_NODE_EVENTS) == 0u);
+
+    // sheng_awdl_nodes_clear (sleep) does the same.
+    sheng_awdl_nodes_ppp_done(&nodes, a);
+    (void)sheng_awdl_nodes_take_events(&nodes, evs, SHENG_AWDL_MAX_NODE_EVENTS);
+    sheng_awdl_nodes_clear(&nodes);
+    CHECK(sheng_awdl_nodes_take_events(&nodes, evs, SHENG_AWDL_MAX_NODE_EVENTS) == 1u && evs[0].kind == SHENG_AWDL_NODE_ABSENT);
+
+    // Table full: the oldest entry the driver does not list is replaced, and its presence withdrawn first.
+    for (unsigned i = 0; i < SHENG_AWDL_MAX_NODES + 1u; i++) {
+      uint8_t m[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, (uint8_t)i };
+      sheng_awdl_nodes_ppp_done(&nodes, m);
+    }
+    const uint32_t n_full = sheng_awdl_nodes_take_events(&nodes, evs, SHENG_AWDL_MAX_NODE_EVENTS);
+    CHECK(n_full == SHENG_AWDL_MAX_NODES + 2u);
+    CHECK(evs[SHENG_AWDL_MAX_NODES].kind == SHENG_AWDL_NODE_ABSENT && evs[SHENG_AWDL_MAX_NODES].mac[5] == 0u);
+    CHECK(evs[SHENG_AWDL_MAX_NODES + 1u].kind == SHENG_AWDL_NODE_PRESENT &&
+          evs[SHENG_AWDL_MAX_NODES + 1u].mac[5] == SHENG_AWDL_MAX_NODES);
+
+    // Event queue overflow is counted, never written past the end.
+    sheng_awdl_nodes_init(&nodes);
+    for (unsigned i = 0; i < 3u * SHENG_AWDL_MAX_NODE_EVENTS; i++) {
+      uint8_t m[6] = { 0x02, 0x99, 0x00, 0x00, (uint8_t)(i >> 8), (uint8_t)i };
+      sheng_awdl_nodes_ppp_done(&nodes, m);
+    }
+    CHECK(nodes.event_drops > 0u);
+    CHECK(sheng_awdl_nodes_take_events(&nodes, evs, SHENG_AWDL_MAX_NODE_EVENTS) == SHENG_AWDL_MAX_NODE_EVENTS);
   }
 
   printf("PASS: check-wifi-awdl-host (%d checks, sleep-ack=%lld ms)\n", g_checks, (long long)elapsed_ms);

@@ -19,6 +19,8 @@
 #include <sys/kpi_mbuf.h>
 #include <sys/systm.h>
 #include <net/kpi_interface.h>
+#include <net/if_dl.h>
+#include <net/if_types.h>
 extern "C" {
 #include <net/bpf.h>
 }
@@ -42,6 +44,10 @@ extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" void sheng_wifi_wake(void);
 extern "C" int sheng_awdl_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
 extern "C" void sheng_bt_set_awdl_coex(int active) __attribute__((weak_import));
+// KERNEL_PRIVATE in <net/kpi_interface.h>; signatures as in bsd/net/kpi_interface.c.
+extern "C" errno_t ifnet_notice_node_presence(ifnet_t ifp, struct sockaddr *sa, int32_t rssi, int lqm, int npm,
+                                              u_int8_t srvinfo[48]);
+extern "C" errno_t ifnet_notice_node_absence(ifnet_t ifp, struct sockaddr *sa);
 
 namespace {
 
@@ -59,6 +65,11 @@ static_assert(sizeof(apple80211req_awdl) == 40 && __builtin_offsetof(apple80211r
 IOLock *gAwdlLock;
 bool gAwdlStarted;
 sheng_awdl_ioctl_state *gAwdlState;
+// IPv6 neighbours on awdl0 (see struct sheng_awdl_nodes). gAwdlNodeLock may be taken while gAwdlLock is held
+// (POST_PRESENCE_DONE), never the other way round, and no driver call or KPI runs under it.
+IOLock *gAwdlNodeLock;
+sheng_awdl_nodes *gAwdlNodes;
+uint32_t gAwdlNodeLogCount;
 constexpr uint32_t kAwdlDiagLogLimit = 64u;
 uint32_t gAwdlLogged[1024 / 32];
 uint32_t gAwdlCtrlLogCount;
@@ -170,6 +181,53 @@ int opsSetServiceTlvs(void *, const uint8_t *tlvs, size_t len) {
   return nw_wifi_awdl_set_service_tlvs(tlvs, len);
 }
 
+void opsPresenceDone(void *, const uint8_t mac[6]) {
+  if (!gAwdlNodeLock || !gAwdlNodes || !mac) return;
+  IOLockLock(gAwdlNodeLock);
+  sheng_awdl_nodes_ppp_done(gAwdlNodes, mac);
+  IOLockUnlock(gAwdlNodeLock);
+}
+
+// Hands queued neighbour events to the IPv6 stack. Call without gAwdlLock or gAwdlNodeLock held.
+void drainAwdlNodes() {
+  if (!gAwdlNodeLock || !gAwdlNodes) return;
+  sheng_awdl_node_event evs[SHENG_AWDL_MAX_NODE_EVENTS];
+  IOLockLock(gAwdlNodeLock);
+  const uint32_t n = sheng_awdl_nodes_take_events(gAwdlNodes, evs, SHENG_AWDL_MAX_NODE_EVENTS);
+  const uint32_t drops = gAwdlNodes->event_drops;
+  IOLockUnlock(gAwdlNodeLock);
+  if (n == 0u) return;
+  ifnet_t ifp = sheng_ethernet_awdl_ifnet();
+  for (uint32_t i = 0; i < n; i++) {
+    errno_t rc = ENXIO;
+    if (ifp) {
+      struct sockaddr_dl sdl;
+      memset(&sdl, 0, sizeof sdl);
+      sdl.sdl_len = sizeof sdl;
+      sdl.sdl_family = AF_LINK;
+      sdl.sdl_index = static_cast<u_short>(ifnet_index(ifp));
+      sdl.sdl_type = IFT_ETHER;
+      sdl.sdl_alen = 6;
+      memcpy(LLADDR(&sdl), evs[i].mac, 6);
+      if (evs[i].kind == SHENG_AWDL_NODE_PRESENT) {
+        u_int8_t srvinfo[48];
+        memset(srvinfo, 0, sizeof srvinfo);
+        rc = ifnet_notice_node_presence(ifp, reinterpret_cast<struct sockaddr *>(&sdl), evs[i].rssi, 100, 100, srvinfo);
+      } else {
+        rc = ifnet_notice_node_absence(ifp, reinterpret_cast<struct sockaddr *>(&sdl));
+      }
+    }
+    uint32_t cur = __atomic_load_n(&gAwdlNodeLogCount, __ATOMIC_RELAXED);
+    if (cur < kAwdlDiagLogLimit &&
+        __atomic_compare_exchange_n(&gAwdlNodeLogCount, &cur, cur + 1u, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      awdlLog(6, "wifi-awdl: node %s %02x:%02x:%02x:%02x:%02x:%02x rssi %d rc %d drops %u",
+              evs[i].kind == SHENG_AWDL_NODE_PRESENT ? "presence" : "absence",
+              evs[i].mac[0], evs[i].mac[1], evs[i].mac[2], evs[i].mac[3], evs[i].mac[4], evs[i].mac[5],
+              static_cast<int>(evs[i].rssi), static_cast<int>(rc), static_cast<unsigned>(drops));
+    }
+  }
+}
+
 const sheng_awdl_ops kAwdlOps = {
   nullptr,
   opsConfigure,
@@ -182,6 +240,7 @@ const sheng_awdl_ops kAwdlOps = {
   opsWakeWorker,
   opsTxAction,
   opsSetServiceTlvs,
+  opsPresenceDone,
 };
 
 const sheng_awdl_errnos kAwdlErrnos = { EINVAL, EOPNOTSUPP };
@@ -237,6 +296,12 @@ void onAwdlStateChanged(const struct nw_wifi_awdl_status *status) {
   }
   uint32_t ev = status->enabled ? (status->is_master ? 2u : 1u) : 0u;
   postAwdlEvent(nullptr, SHENG_A80211_EV_AWDL_SYNC_STATE, &ev, sizeof ev);
+  if (gAwdlNodeLock && gAwdlNodes) {
+    IOLockLock(gAwdlNodeLock);
+    sheng_awdl_nodes_update(gAwdlNodes, status);
+    IOLockUnlock(gAwdlNodeLock);
+    drainAwdlNodes();
+  }
 }
 
 void onAwdlBtCoexChanged(int ch6_active) {
@@ -361,6 +426,7 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
     logCtrlSet = true;
   }
   IOLockUnlock(gAwdlLock);
+  if (isSet && rq->req_type == SHENG_A80211_AWDL_PEER_PRESENCE) drainAwdlNodes();
 
   if (rc == 0 && !isSet) {
     rq->req_val = reqVal;
@@ -420,6 +486,12 @@ extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {
   IOLockLock(gAwdlLock);
   sheng_awdl_handle_sleep(gAwdlState, &kAwdlOps);
   IOLockUnlock(gAwdlLock);
+  if (gAwdlNodeLock && gAwdlNodes) {
+    IOLockLock(gAwdlNodeLock);
+    sheng_awdl_nodes_clear(gAwdlNodes);
+    IOLockUnlock(gAwdlNodeLock);
+    drainAwdlNodes();
+  }
   awdlLog(6, "wifi-awdl: synchronous sleep quiesce complete");
 }
 
@@ -441,6 +513,17 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
     return;
   }
   sheng_awdl_state_init(gAwdlState, primary_mac);
+  gAwdlNodeLock = IOLockAlloc();
+  gAwdlNodes = static_cast<sheng_awdl_nodes *>(IOMallocData(sizeof(*gAwdlNodes)));
+  if (gAwdlNodes) sheng_awdl_nodes_init(gAwdlNodes);
+  if (!gAwdlNodeLock || !gAwdlNodes) {
+    // awdl0 still works without neighbour posting; say so once.
+    if (gAwdlNodes) IOFreeData(gAwdlNodes, sizeof(*gAwdlNodes));
+    if (gAwdlNodeLock) IOLockFree(gAwdlNodeLock);
+    gAwdlNodes = nullptr;
+    gAwdlNodeLock = nullptr;
+    awdlLog(3, "wifi-awdl: neighbour table allocation failed");
+  }
   uint8_t ethMac[6];
   if (sheng_ethernet_awdl_mac(ethMac)) {
     memcpy(gAwdlState->mac, ethMac, 6);
@@ -448,6 +531,10 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
 
   nw_wifi_awdl_set_events(&kAwdlDriverEvents);
   if (!sheng_ethernet_awdl_attach(awdlOutput, awdlIoctlRequest, awdlKernelRequest)) {
+    if (gAwdlNodes) IOFreeData(gAwdlNodes, sizeof(*gAwdlNodes));
+    if (gAwdlNodeLock) IOLockFree(gAwdlNodeLock);
+    gAwdlNodes = nullptr;
+    gAwdlNodeLock = nullptr;
     IOFreeData(gAwdlState, sizeof(*gAwdlState));
     gAwdlState = nullptr;
     IOLockFree(gAwdlLock);
