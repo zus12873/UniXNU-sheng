@@ -122,7 +122,8 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_log, CTLTYPE_STRING | CTLFLAG_RD | CTLF
 
 // Diagnostic AWDL receive variant (awdl=1 only), 0 by default. Bits 0-1 pick a test RXDMA ring selection, bit 2 turns the
 // standalone monitor vdev on, bit 3 keeps the setting, bit 4 adds MD data to RX filter mode 2, bit 5 drops the ARPA TLV,
-// bits 6-12 drop one TLV each, bit 13 starts the monitor vdev only during AWDL ROCs; otherwise the WiFi worker reverts
+// bits 6-12 drop one TLV each, bit 13 starts the monitor vdev only during AWDL ROCs, bit 14 drops the station's own
+// frames found in the monitor ring instead of passing them on; otherwise the WiFi worker reverts
 // a setting to 0 after 60 s, so a
 // variant that stalls en0 recovers on its own. It is judged by the "awdl: md" lines of kern.unixnu_wifi_log.
 extern int nw_awdl_diag_rxcfg(int set, int value) __attribute__((weak_import));
