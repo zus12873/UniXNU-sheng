@@ -495,6 +495,19 @@ extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {
   awdlLog(6, "wifi-awdl: synchronous sleep quiesce complete");
 }
 
+extern "C" void sheng_wifi_awdl_radio_power(int on) {
+  if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return;
+  IOLockLock(gAwdlLock);
+  sheng_awdl_handle_radio_power(gAwdlState, &kAwdlOps, on);
+  IOLockUnlock(gAwdlLock);
+  if (!on && gAwdlNodeLock && gAwdlNodes) {
+    IOLockLock(gAwdlNodeLock);
+    sheng_awdl_nodes_clear(gAwdlNodes);
+    IOLockUnlock(gAwdlNodeLock);
+    drainAwdlNodes();
+  }
+}
+
 extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
   unsigned enabled = 0;
   if (!PE_parse_boot_argn("awdl", &enabled, sizeof enabled) || enabled != 1) return;
@@ -557,5 +570,6 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
 
 extern "C" void sheng_wifi_awdl_start(const uint8_t *) {}
 extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {}
+extern "C" void sheng_wifi_awdl_radio_power(int) {}
 
 #endif

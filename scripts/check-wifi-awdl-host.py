@@ -221,12 +221,13 @@ int main() {
   memcpy(pref, buf, sizeof(pref));
   CHECK(len == 12u && pref[0] == 1u && pref[1] == 149u && pref[2] == 6u);
 
-  // SET COUNTRY_CODE "CN" pushes CN chanseq (ch 6 + ch 149) and posts EV_COUNTRY_CODE (11).
+  // SET COUNTRY_CODE "CN" pushes Apple-aligned CN chanseq (slots 0/2/10 = ch 149, slot 8 = ch 6) and posts EV_COUNTRY_CODE (11).
   drv.events.clear();
   buf[0] = 'c'; buf[1] = 'n'; buf[2] = 0;
   len = 3;
   CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_COUNTRY_CODE, &val, &len, buf, sizeof(buf)) == 0);
-  CHECK(drv.chanseq_calls == 1 && drv.st.chanseq[0] == 6u && drv.st.chanseq[8] == 149u && drv.st.chanseq[4] == 0u);
+  CHECK(drv.chanseq_calls == 1 && drv.st.chanseq[0] == 149u && drv.st.chanseq[2] == 149u &&
+        drv.st.chanseq[8] == 6u && drv.st.chanseq[10] == 149u && drv.st.chanseq[4] == 0u);
   CHECK(drv.events.size() == 1u && drv.events[0] == SHENG_A80211_EV_COUNTRY_CODE);
 
   // 4a. Idle SUSPEND/RESUME (airportd SUSPEND AWDL during en0 join -> wifip2pd OPER_MODE=2,
@@ -502,15 +503,15 @@ int main() {
   struct sheng_wifi_channel ch0{}, ch8{};
   memcpy(&ch0, buf + 12u + 0u * 12u, sizeof(ch0));
   memcpy(&ch8, buf + 12u + 8u * 12u, sizeof(ch8));
-  CHECK(ch0.channel == 6u && (ch0.flags & SHENG_APPLE80211_C_FLAG_2GHZ) != 0);
-  CHECK(ch8.channel == 149u && (ch8.flags & SHENG_APPLE80211_C_FLAG_5GHZ) != 0);
+  CHECK(ch0.channel == 149u && (ch0.flags & SHENG_APPLE80211_C_FLAG_5GHZ) != 0);
+  CHECK(ch8.channel == 6u && (ch8.flags & SHENG_APPLE80211_C_FLAG_2GHZ) != 0);
 
   // Modify slot 4 to ch 44 in the 400-byte wire struct and SET back.
   struct sheng_wifi_channel ch4 = { 1u, 44u, SHENG_APPLE80211_C_FLAG_5GHZ | SHENG_APPLE80211_C_FLAG_20MHZ };
   memcpy(buf + 12u + 4u * 12u, &ch4, sizeof(ch4));
   len = 400u;
   CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SYNC_CHANSEQ, &val, &len, buf, sizeof(buf)) == 0);
-  CHECK(drv.st.chanseq[0] == 6u && drv.st.chanseq[4] == 44u && drv.st.chanseq[8] == 149u);
+  CHECK(drv.st.chanseq[0] == 149u && drv.st.chanseq[4] == 44u && drv.st.chanseq[8] == 6u);
 
   // 7. Corrected 26C5035r IOCTLs: SERVICE_PARAMS (119, 44 B -> encoded 0x06 TLV), PEER_SVC_REQ (120),
   //    OOB_REQ (149) / OOB_AUTO_REQ (225) / OOB_SEC_PAYLOAD (342), SYNC_TEMPLATE (151),
@@ -785,10 +786,34 @@ int main() {
   CHECK(SHENG_A80211_EV_DRIVER_AVAILABLE == 55);
 
   // 10. Wake notification posts APPLE80211_M_DRIVER_AVAILABLE (55) again.
+  //     After explicit kPower(0) above, wake keeps power_on == 0 until radio power is turned back on.
   drv.events.clear();
   sheng_awdl_handle_wake(&st, &ops);
-  CHECK(st.sleeping == 0u);
+  CHECK(st.sleeping == 0u && st.power_on == 0u);
   CHECK(drv.events.size() == 1u && drv.events[0] == SHENG_A80211_EV_DRIVER_AVAILABLE);
+
+  // 10b. System sleep/wake regression (cd88an): when Wi-Fi radio is ON, even back-to-back
+  //      sleep quiesce calls (ShengSleep + PMRootDomain) followed by system wake MUST restore
+  //      power_on == 1 so subsequent AirDrop/SYNC_ENABLED reactivates awdl0 without reboot!
+  sheng_awdl_handle_radio_power(&st, &ops, 1);
+  CHECK(st.power_on == 1u && st.sleeping == 0u);
+  sheng_awdl_handle_sleep(&st, &ops);
+  sheng_awdl_handle_sleep(&st, &ops);
+  CHECK(st.sleeping == 1u && st.power_on == 0u && drv.link_up == 0);
+  sheng_awdl_handle_wake(&st, &ops);
+  CHECK(st.sleeping == 0u && st.power_on == 1u);
+  uint32_t sync_on[3] = { 1u, 0u, 1u };
+  memcpy(buf, sync_on, sizeof(sync_on));
+  len = sizeof(sync_on); val = 1;
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SYNC_ENABLED, &val, &len, buf, sizeof(buf)) == 0);
+  CHECK(st.sync_enabled == 1u && drv.link_up == 1);
+  // Explicit radio off stays off across wake until radio is turned back on.
+  sheng_awdl_handle_radio_power(&st, &ops, 0);
+  CHECK(st.power_on == 0u && drv.link_up == 0);
+  sheng_awdl_handle_wake(&st, &ops);
+  CHECK(st.sleeping == 0u && st.power_on == 0u);
+  sheng_awdl_handle_radio_power(&st, &ops, 1);
+  CHECK(st.power_on == 1u && st.sleeping == 0u);
 
   // 11. IO80211 IOUC event pipe ring layout, wraparound 'P' padding, consumer roundtrip, and bounds hardening.
   static_assert(sizeof(sheng_awdl_iouc_event_meta) == 0x30u, "IOUC event metadata must be 48 bytes");

@@ -403,26 +403,32 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_country_defaults(const char cc
   if (sheng_awdl_cc_is_alpha2(cc) && cc[0] == 'C' && cc[1] == 'N') {
     m = 149u;
     s = 6u;
-    seq[0] = 6u;
-    seq[8] = 149u;
+    seq[0] = 149u;
+    seq[2] = 149u;
+    seq[8] = 6u;
+    seq[10] = 149u;
   } else if (sheng_awdl_cc_is_eu_jp(cc)) {
     m = 44u;
     s = 6u;
-    seq[0] = 6u;
-    seq[8] = 44u;
+    seq[0] = 44u;
+    seq[2] = 44u;
+    seq[8] = 6u;
+    seq[10] = 44u;
   } else if (sheng_awdl_cc_is_alpha2(cc) &&
              ((cc[0] == 'U' && cc[1] == 'S') || (cc[0] == 'C' && cc[1] == 'A'))) {
     m = 44u;
     s = 149u;
-    seq[0] = 6u;
-    seq[4] = 44u;
-    seq[8] = 149u;
+    seq[0] = 44u;
+    seq[2] = 149u;
+    seq[8] = 6u;
+    seq[10] = 149u;
   } else {
     m = 149u;
     s = 6u;
-    seq[0] = 6u;
-    seq[4] = 149u;
-    seq[8] = 44u;
+    seq[0] = 149u;
+    seq[2] = 44u;
+    seq[8] = 6u;
+    seq[10] = 149u;
   }
   if (master_ch) *master_ch = m;
   if (sec_ch) *sec_ch = s;
@@ -444,6 +450,7 @@ struct sheng_awdl_ioctl_state {
   char country_code[3];
   uint8_t country_explicit;
   uint8_t power_on;
+  uint8_t power_before_sleep;
   uint8_t sleeping;
   uint8_t sync_enabled;
   uint8_t sync_requested;
@@ -646,6 +653,7 @@ static inline void sheng_awdl_state_init(struct sheng_awdl_ioctl_state *st, cons
   st->country_code[1] = 'X';
   st->country_code[2] = '\0';
   st->power_on = 1u;
+  st->power_before_sleep = 1u;
   st->sleeping = 0u;
   st->sync_enabled = 0u;
   st->sync_requested = 0u;
@@ -1156,6 +1164,9 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_refresh_country(struct sheng_a
 static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl_ioctl_state *st,
                                            const struct sheng_awdl_ops *ops) {
   if (!st || !ops) return;
+  if (!st->sleeping) {
+    st->power_before_sleep = st->power_on;
+  }
   st->sleeping = 1u;
   st->power_on = 0u;
   st->sync_enabled = 0u;
@@ -1169,16 +1180,6 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl
   if (ops->post_event) {
     uint32_t avail = 0u;
     ops->post_event(ops->ctx, SHENG_A80211_EV_POWER_CHANGED, NULL, 0u);
-    ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
-  }
-}
-
-static inline void sheng_awdl_handle_wake(struct sheng_awdl_ioctl_state *st,
-                                          const struct sheng_awdl_ops *ops) {
-  if (!st || !ops) return;
-  st->sleeping = 0u;
-  if (ops->post_event) {
-    uint32_t avail = 1u;
     ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
   }
 }
@@ -1223,6 +1224,40 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_sync_hardware(struct sheng_awd
     uint32_t ev = want ? 2u : 0u;
     ops->post_event(ops->ctx, SHENG_A80211_EV_AWDL_SYNC_STATE, &ev, sizeof(ev));
   }
+}
+
+static inline void sheng_awdl_handle_wake(struct sheng_awdl_ioctl_state *st,
+                                          const struct sheng_awdl_ops *ops) {
+  if (!st || !ops) return;
+  st->sleeping = 0u;
+  if (st->power_before_sleep) {
+    st->power_on = 1u;
+  }
+  if (ops->post_event) {
+    uint32_t avail = 1u;
+    ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
+  }
+  sheng_awdl_sync_hardware(st, ops);
+}
+
+static inline void sheng_awdl_handle_radio_power(struct sheng_awdl_ioctl_state *st,
+                                                 const struct sheng_awdl_ops *ops,
+                                                 int on) {
+  if (!st || !ops) return;
+  if (!on) {
+    sheng_awdl_handle_sleep(st, ops);
+    st->power_before_sleep = 0u;
+    return;
+  }
+  st->sleeping = 0u;
+  st->power_on = 1u;
+  st->power_before_sleep = 1u;
+  if (ops->post_event) {
+    uint32_t avail = 1u;
+    ops->post_event(ops->ctx, SHENG_A80211_EV_POWER_CHANGED, NULL, 0u);
+    ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
+  }
+  sheng_awdl_sync_hardware(st, ops);
 }
 
 static inline uint32_t sheng_awdl_default_tx_freq(const struct sheng_awdl_ioctl_state *st) {
@@ -1355,17 +1390,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         memcpy(&w2, buf + 8, 4);
         on = (w2 != 0) ? 1u : 0u;
       }
-      if (!on) {
-        sheng_awdl_handle_sleep(st, ops);
-        return 0;
-      }
-      st->sleeping = 0u;
-      st->power_on = 1u;
-      if (ops->post_event) {
-        uint32_t avail = 1u;
-        ops->post_event(ops->ctx, SHENG_A80211_EV_POWER_CHANGED, NULL, 0u);
-        ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
-      }
+      sheng_awdl_handle_radio_power(st, ops, (int)on);
       return 0;
     }
     case SHENG_A80211_COUNTRY_CODE: {

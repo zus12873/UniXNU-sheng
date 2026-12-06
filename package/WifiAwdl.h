@@ -11,6 +11,7 @@ extern "C" {
 
 void sheng_wifi_awdl_start(const uint8_t primary_mac[6]);
 void sheng_wifi_awdl_sleep_quiesce(void);
+void sheng_wifi_awdl_radio_power(int on);
 
 #ifdef __cplusplus
 }
