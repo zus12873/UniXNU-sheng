@@ -1243,6 +1243,17 @@ def main():
         raise SystemExit("FAIL: WifiAwdlCore.h must not treat non-zero AWDL_OPER_MODE (2=SUSPENDED) as active")
 
     awdl_src = (ROOT / "package/WifiAwdl.cpp").read_text()
+    rx_match = re.search(r"void onAwdlRx\([^)]*\)\s*\{.*?\n\}", awdl_src, re.S)
+    if not rx_match:
+        raise SystemExit("FAIL: WifiAwdl.cpp missing onAwdlRx()")
+    rx_code = re.sub(r"//.*", "", rx_match.group(0))
+    if not re.search(r"unsigned\s+(?:int\s+)?maxchunks\s*=\s*1u?\s*;", rx_code) or \
+            "mbuf_allocpacket(MBUF_DONTWAIT, len + kAlign, &maxchunks, &m)" not in rx_code:
+        raise SystemExit("FAIL: WifiAwdl.cpp onAwdlRx must pass &maxchunks (initialized to 1) to mbuf_allocpacket")
+    if "mbuf_next(m) != nullptr" in rx_code:
+        raise SystemExit("FAIL: WifiAwdl.cpp onAwdlRx must not drop multi-chunk mbuf chains (292-576 B RX black hole)")
+    if "for (mbuf_t n = m; n; n = mbuf_next(n))" not in rx_code:
+        raise SystemExit("FAIL: WifiAwdl.cpp onAwdlRx must copy safely across multi-chunk mbuf chains")
     tap_pos = awdl_src.find("bpf_tap_in(ifp, DLT_EN10MB, m, nullptr, 0);")
     adj_pos = awdl_src.find("mbuf_adj(m, 14);")
     if "#include <net/bpf.h>" not in awdl_src or tap_pos < 0 or adj_pos < 0 or tap_pos >= adj_pos:

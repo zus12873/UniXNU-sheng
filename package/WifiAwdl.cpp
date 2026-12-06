@@ -251,18 +251,37 @@ void onAwdlRx(const uint8_t *eth, size_t len) {
   if (!ifp) { gAwdlRxDrop++; return; }
 
   constexpr size_t kAlign = 2;
+  // Request a single contiguous cluster (maxchunks=1): passing nullptr lets XNU return
+  // a 2-mbuf chain for medium Ethernet frames (~292-576 B), which previously dropped
+  // multi-chunk packets and black-holed AirDrop pairing/prepair RPCs.
+  unsigned int maxchunks = 1;
   mbuf_t m = nullptr;
-  if (mbuf_allocpacket(MBUF_DONTWAIT, len + kAlign, nullptr, &m) != 0 || !m) {
-    gAwdlRxDrop++;
-    return;
+  if (mbuf_allocpacket(MBUF_DONTWAIT, len + kAlign, &maxchunks, &m) != 0 || !m) {
+    if (mbuf_allocpacket(MBUF_DONTWAIT, len + kAlign, nullptr, &m) != 0 || !m) {
+      gAwdlRxDrop++;
+      return;
+    }
   }
-  if (mbuf_next(m) != nullptr || mbuf_maxlen(m) < len + kAlign) {
+  size_t done = 0;
+  bool first = true;
+  for (mbuf_t n = m; n; n = mbuf_next(n)) {
+    size_t room = mbuf_maxlen(n) - mbuf_leadingspace(n);
+    if (first) {
+      if (room < kAlign + 14) { done = 0; break; }
+      mbuf_setdata(n, static_cast<uint8_t *>(mbuf_datastart(n)) + mbuf_leadingspace(n) + kAlign, 0);
+      room -= kAlign;
+      first = false;
+    }
+    const size_t take = (len - done) < room ? (len - done) : room;
+    if (take > 0) memcpy(mbuf_data(n), eth + done, take);
+    mbuf_setlen(n, take);
+    done += take;
+  }
+  if (done != len) {
     mbuf_freem(m);
     gAwdlRxDrop++;
     return;
   }
-  mbuf_setdata(m, static_cast<uint8_t *>(mbuf_datastart(m)) + kAlign, len);
-  memcpy(mbuf_data(m), eth, len);
   mbuf_pkthdr_setlen(m, len);
   mbuf_pkthdr_setrcvif(m, ifp);
   bpf_tap_in(ifp, DLT_EN10MB, m, nullptr, 0);
