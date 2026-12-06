@@ -98,14 +98,15 @@ int main() {
     queued = nullptr;
     CHECK(releases == 1);
 
-    // Linux -ENOBUFS (-105) must map to Darwin ENOBUFS (55) on direct if_output and Dropped on ShengEthernet.
+    // Linux -ENOBUFS (-105) must map to Darwin ENOBUFS (55) on BOTH if_output and ShengEthernet::outputPacket
+    // (never kIOReturnOutputDropped == 1 == Darwin EPERM, which breaks TCP/TLS sockets under ring pressure).
     tx_result = -105;
     releases = 0;
     errno_t rc = if_output(gIf, make_packet(60, &releases));
-    CHECK(rc == 55 && releases == 1 && errors == 1 && wakes == 1);
+    CHECK(rc == ENOBUFS && releases == 1 && errors == 1 && wakes == 1);
     releases = 0;
     out = controller.outputPacket(make_packet(60, &releases), nullptr);
-    CHECK(out == kIOReturnOutputDropped && releases == 1 && errors == 2 && wakes == 1);
+    CHECK(out == ENOBUFS && out != kIOReturnOutputDropped && releases == 1 && errors == 2 && wakes == 1);
 
     for (size_t length : {size_t(13), size_t(2001)}) {
         releases = 0;
@@ -113,7 +114,7 @@ int main() {
         CHECK(rc == EINVAL && releases == 1);
         releases = 0;
         out = controller.outputPacket(make_packet(length, &releases), nullptr);
-        CHECK(out == kIOReturnOutputDropped && releases == 1);
+        CHECK(out == EINVAL && out != kIOReturnOutputDropped && releases == 1);
     }
     CHECK(errors == 6 && submissions == 3);
 
@@ -122,11 +123,17 @@ int main() {
     releases = 0;
     rc = if_output(gIf, make_packet(60, &releases));
     CHECK(rc == EINVAL && releases == 1);
+    releases = 0;
+    out = controller.outputPacket(make_packet(60, &releases), nullptr);
+    CHECK(out == EINVAL && out != kIOReturnOutputDropped && releases == 1);
 
     tx_result = -12;
     releases = 0;
     rc = if_output(nullptr, make_packet(60, &releases));
     CHECK(rc == ENOMEM && releases == 1);
+    releases = 0;
+    out = controller.outputPacket(make_packet(60, &releases), nullptr);
+    CHECK(out == ENOMEM && out != kIOReturnOutputDropped && releases == 1);
 
     tx_result = 1;
     releases = 0;
@@ -149,14 +156,14 @@ int main() {
     gWifiOutput = nullptr;
     releases = 0;
     out = controller.outputPacket(make_packet(60, &releases), nullptr);
-    CHECK(out == kIOReturnOutputDropped && releases == 1);
+    CHECK(out == ENOBUFS && out != kIOReturnOutputDropped && releases == 1);
 #if defined(SHENG_WIFI_ETHERNET) && SHENG_WIFI_ETHERNET
     // On macOS, IONetworkInterface already taps TX via feedPacketOutputTap before ShengEthernet::outputPacket().
     CHECK(bpf_out_taps == 0);
-    printf("wifi tx (macOS SHENG_WIFI_ETHERNET=1): no duplicate bpf_tap_out, success/refusal/bounds/ownership passed\n");
+    printf("wifi tx (macOS SHENG_WIFI_ETHERNET=1): no duplicate bpf_tap_out, Darwin errno propagation passed\n");
 #else
-    // On raw ifnet builds (iPadOS), every valid TX with non-null ifp (6 calls above) taps bpf_tap_out once.
-    CHECK(bpf_out_taps == 6);
-    printf("wifi tx (raw ifnet SHENG_WIFI_ETHERNET=0): bpf_tap_out=%u, success/refusal/bounds/ownership passed\n", bpf_out_taps);
+    // On raw ifnet builds (iPadOS), every valid TX with non-null ifp (8 calls above) taps bpf_tap_out once.
+    CHECK(bpf_out_taps == 8);
+    printf("wifi tx (raw ifnet SHENG_WIFI_ETHERNET=0): bpf_tap_out=%u, Darwin errno propagation passed\n", bpf_out_taps);
 #endif
 }

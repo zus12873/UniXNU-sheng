@@ -560,16 +560,20 @@ public:
         return kIOReturnSuccess;
     }
 #endif
-    // The WiFi module consumes every frame and reports whether its queue accepted it.
+    // IONetworkController::createOutputQueue() is not overridden (returns NULL), so
+    // IONetworkInterface::if_output returns outputPacket()'s value directly as BSD errno_t.
+    // Propagate the Darwin errno from WifiNet/WifiAwdl (0, ENOBUFS, ENOMEM, EINVAL) or
+    // ENOBUFS when unattached; never return kIOReturnOutputDropped (1 == Darwin EPERM),
+    // which turns transient ring pressure into fatal socket EPERM / TLS handshake aborts.
     UInt32 outputPacket(mbuf_t packet, void *) override {
 #ifndef SHENG_WIFI_TX_HOST_TEST
         int (*output)(mbuf_t) = isAwdl ? gAwdlOutput : gWifiOutput;
 #else
         int (*output)(mbuf_t) = gWifiOutput;
 #endif
-        if (output) return output(packet) == 0 ? kIOReturnOutputSuccess : kIOReturnOutputDropped;
+        if (output) return static_cast<UInt32>(output(packet));
         freePacket(packet);
-        return kIOReturnOutputDropped;
+        return ENOBUFS;
     }
 #ifndef SHENG_WIFI_TX_HOST_TEST
     void link(bool up) {
