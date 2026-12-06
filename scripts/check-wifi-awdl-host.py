@@ -1089,7 +1089,8 @@ int main() {
   // (keyLen | name 00 rrtype 01 | valLen | 00 00 | value); the kernel re-encodes them before they go on air
   // (IO80211ServiceRequestDescriptor: putAsNameD2Dv1, compressAwdl, copyData; buildServiceResponseTlvs):
   // 02 | len | nameLen (n + 1) | AWDL-compressed name | rrtype | rdlen | 00 00 | rdata. The Mac's wifip2pd
-  // rejects the whole frame on any other layout. Only airdrop/airplay/raop names go on air, PTR then SRV then TXT;
+  // rejects the whole frame on any other layout. Allowed services (airplay/raop/airdrop + macOS 27 Rapport
+  // pairing services appsvcprepair/applicationservicepairing) go on air, PTR then SRV then TXT;
   // the ip6.arpa PTR becomes the ARPA (0x10) host; 0x01 never goes on air; 0x06 carries the SUI (+1 per 0x02
   // IOCTL) and the SSTH bitmap (CRC-8 of each expanded record name).
   {
@@ -1146,11 +1147,13 @@ int main() {
     CHECK(s2.active_service_count == 6u); /* stored as given */
 
     // Expected on air: 0x06 (SUI 5: five 0x02 IOCTLs; SSTH of _airdrop._tcp, <inst>._airdrop._tcp and
-    // _appsvcprepair._tcp: CRC-8 0x9e, 0x18, 0x2d -> byte map 0x00080028, bytes 01 20 40), 0x10, PTR, SRV, TXT.
+    // _appsvcprepair._tcp: CRC-8 0x9e, 0x18, 0x2d -> byte map 0x00080028, bytes 01 20 40), 0x10,
+    // PTR (_appsvcprepair + _airdrop), SRV (_airdrop), TXT (_airdrop).
     B want = { 0x06, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x28, 0x00, 0x08, 0x00, 0x01, 0x20, 0x40 };
     B arpa_v = { 0x03 }; lbl(arpa_v, host); arpa_v.push_back(0xc0); arpa_v.push_back(0x0c);
     want.push_back(0x10); want.push_back((uint8_t)arpa_v.size()); want.push_back(0); want = cat(want, arpa_v);
     B on_inst; lbl(on_inst, inst); on_inst.push_back(0xc0); on_inst.push_back(0x07);
+    B on_app; lbl(on_app, "_appsvcprepair"); on_app.push_back(0xc0); on_app.push_back(0x0a);
     auto air = [&](const B &name, uint8_t rr, const B &rdata) {
       const size_t vl = name.size() + rdata.size() + 7u;
       B t = { 0x02, (uint8_t)vl, (uint8_t)(vl >> 8), (uint8_t)(name.size() + 1u), (uint8_t)((name.size() + 1u) >> 8) };
@@ -1158,11 +1161,13 @@ int main() {
       t.push_back((uint8_t)rdata.size()); t.push_back((uint8_t)(rdata.size() >> 8)); t.push_back(0); t.push_back(0);
       return cat(t, rdata);
     };
+    B app_rd; lbl(app_rd, "Tablet");
     B ptr_rd; lbl(ptr_rd, inst);
     B srv_rd = { 0x00, 0x00, 0x00, 0x00, 0x22, 0x42 }; lbl(srv_rd, host); srv_rd.push_back(0xc0); srv_rd.push_back(0x0c);
+    const B a_app = air(on_app, 0x0c, app_rd);
     const B a_ptr = air(B{ 0xc0, 0x07 }, 0x0c, ptr_rd), a_srv = air(on_inst, 0x21, srv_rd), a_txt = air(on_inst, 0x10, v_txt);
-    want = cat(cat(cat(want, a_ptr), a_srv), a_txt);
-    CHECK(a_ptr.size() == 25u && a_ptr[1] == 0x16u && a_srv[1] == 0x43u && a_txt[1] == 0x23u);
+    want = cat(cat(cat(cat(want, a_app), a_ptr), a_srv), a_txt);
+    CHECK(a_app.size() == 34u && a_ptr.size() == 25u && a_ptr[1] == 0x16u && a_srv[1] == 0x43u && a_txt[1] == 0x23u);
     CHECK(d2.last_service_tlvs == want);
 
     // A malformed record (fragment offset set) is stored but never sent; the others are unaffected.
@@ -1187,6 +1192,61 @@ int main() {
     CHECK(svc(r_txt, 0) == 0);
     CHECK(d2.last_service_tlvs[6] == 0x56u && d2.last_service_tlvs[7] == 0x12u);
     CHECK(d2.last_service_tlvs[8] == 0x28u && d2.last_service_tlvs[10] == 0x08u && d2.last_service_tlvs[12] == 0x01u);
+
+    // cd88ar regression: macOS 27 Rapport pairing services (_appsvcprepair & _applicationServicePairing,
+    // including mixed-case names and full PTR+SRV+TXT sets) MUST be emitted in 0x02 ServiceResponse TLVs,
+    // while unrelated services (e.g. _other._tcp) remain hashed in 0x06 SSTH only and omitted from 0x02.
+    CHECK(svc(B(), 1) == 0);
+    B n_pair; lbl(n_pair, "_applicationServicePairing"); n_pair = cat(n_pair, tcp_d2d);
+    B n_pair_inst; lbl(n_pair_inst, "MacBook Pro"); n_pair_inst = cat(n_pair_inst, n_pair);
+    B n_pre_inst; lbl(n_pre_inst, "macbook pro"); n_pre_inst = cat(n_pre_inst, n_app);
+    B n_other; lbl(n_other, "_other"); n_other = cat(n_other, tcp_d2d);
+    B v_pair_ptr; lbl(v_pair_ptr, "MacBook Pro"); v_pair_ptr = cat(v_pair_ptr, self_d2d);
+    B v_pair_srv = { 0x00, 0x00, 0x00, 0x00, 0xdf, 0xa8 }; v_pair_srv = cat(v_pair_srv, v_host);
+    B v_pre_srv = { 0x00, 0x00, 0x00, 0x00, 0xdf, 0xa7 }; v_pre_srv = cat(v_pre_srv, v_host);
+    B v_pair_txt; lbl(v_pair_txt, "rpVr=715.2");
+    B v_other; lbl(v_other, "IgnoreMe"); v_other = cat(v_other, self_d2d);
+    CHECK(svc(rec(n_other, 0x0c, v_other), 0) == 0);
+    // Only 0x06 SSTH emitted when only an unrelated service is queued (no 0x02 TLV).
+    CHECK(!d2.last_service_tlvs.empty() && d2.last_service_tlvs[0] == 0x06u);
+    CHECK((size_t)(3u + (d2.last_service_tlvs[1] | (d2.last_service_tlvs[2] << 8))) == d2.last_service_tlvs.size());
+    // Now add full _applicationServicePairing + _appsvcprepair PTR/SRV/TXT (mixed-case + lowercase).
+    CHECK(svc(rec(n_pair, 0x0c, v_pair_ptr), 0) == 0);
+    CHECK(svc(rec(n_pair_inst, 0x10, v_pair_txt), 0) == 0);
+    CHECK(svc(rec(n_pair_inst, 0x21, v_pair_srv), 0) == 0);
+    CHECK(svc(rec(n_app, 0x0c, v_pair_ptr), 0) == 0);
+    CHECK(svc(rec(n_pre_inst, 0x21, v_pre_srv), 0) == 0);
+    CHECK(svc(rec(n_pre_inst, 0x10, v_pair_txt), 0) == 0);
+    // Verify emitted TLV stream: 0x06 followed by 6 0x02 TLVs in strict PTR, PTR, SRV, SRV, TXT, TXT order,
+    // and ZERO occurrences of "_other".
+    {
+      const B &buf_out = d2.last_service_tlvs;
+      size_t off = 0u;
+      CHECK(off + 3u <= buf_out.size() && buf_out[off] == 0x06u);
+      off += 3u + (size_t)(buf_out[off + 1u] | (buf_out[off + 2u] << 8));
+      std::vector<uint8_t> rrs;
+      int saw_pre = 0, saw_pair = 0, saw_other = 0;
+      while (off + 3u <= buf_out.size()) {
+        const uint8_t t = buf_out[off];
+        const size_t tl = (size_t)(buf_out[off + 1u] | (buf_out[off + 2u] << 8));
+        CHECK(t == 0x02u && off + 3u + tl <= buf_out.size());
+        const size_t nlen = (size_t)(buf_out[off + 3u] | (buf_out[off + 4u] << 8));
+        CHECK(nlen >= 3u && 2u + nlen <= tl);
+        const uint8_t *nm = buf_out.data() + off + 5u;
+        const size_t raw_nm_len = nlen - 1u;
+        // _tcp.local compressed to 0xc00a at end of name.
+        CHECK(nm[raw_nm_len - 2u] == 0xc0u && nm[raw_nm_len - 1u] == 0x0au);
+        rrs.push_back(buf_out[off + 5u + raw_nm_len]);
+        if (sheng_awdl_contains_ci((const char *)nm, raw_nm_len, "appsvcprepair")) saw_pre++;
+        if (sheng_awdl_contains_ci((const char *)nm, raw_nm_len, "applicationservicepairing")) saw_pair++;
+        if (sheng_awdl_contains_ci((const char *)nm, raw_nm_len, "_other")) saw_other++;
+        off += 3u + tl;
+      }
+      CHECK(off == buf_out.size());
+      CHECK(rrs.size() == 6u && rrs[0] == 0x0cu && rrs[1] == 0x0cu &&
+            rrs[2] == 0x21u && rrs[3] == 0x21u && rrs[4] == 0x10u && rrs[5] == 0x10u);
+      CHECK(saw_pre == 3 && saw_pair == 3 && saw_other == 0);
+    }
 
     // Flush everything (delete with no data) and clear IOCTL 119: nothing is sent.
     CHECK(svc(B(), 1) == 0);

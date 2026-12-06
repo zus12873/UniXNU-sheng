@@ -974,6 +974,24 @@ static inline size_t sheng_awdl_svc_emit(struct sheng_awdl_ioctl_state *st, cons
   return 3u + tl;
 }
 
+/* Service names allowed in on-air 0x02 ServiceResponse TLVs (stored in __DATA_CONST to preserve __TEXT
+ * headroom). Includes AirDrop/AirPlay/RAOP plus macOS 27 Rapport pairing services (_appsvcprepair and
+ * _applicationservicepairing) so peers discover our pairing endpoints directly in MIF frames. */
+static inline SHENG_AWDL_NOINLINE int sheng_awdl_svc_allowed(const uint8_t *name, size_t name_len) {
+  static const char kAllow[][28] SHENG_AWDL_DC = {
+    "airplay",
+    "raop",
+    "airdrop",
+    "appsvcprepair",
+    "applicationservicepairing",
+  };
+  if (!name || name_len <= 1u) return 0;
+  for (size_t i = 0u; i < sizeof(kAllow) / sizeof(kAllow[0]); i++) {
+    if (sheng_awdl_contains_ci((const char *)name, name_len - 1u, kAllow[i])) return 1;
+  }
+  return 0;
+}
+
 /* Build what goes on air from the stored IOCTL 119/120 state, in st->service_tlvs_scratch (no kernel stack
  * buffers), and push it to Ath12kWifi: 0x06, then 0x10 (if an ip6.arpa PTR is stored), then the 0x02 records.
  * The driver takes the 0x10 host for its own ARPA TLV. */
@@ -1054,7 +1072,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_push_service_tlvs(
     }
   }
 
-  /* 0x02: PTRs, then SRVs, then TXTs, airplay/raop/airdrop names only. */
+  /* 0x02: PTRs, then SRVs, then TXTs, allowed AirDrop/AirPlay/RAOP and Rapport pairing services only. */
   static const uint8_t kPasses[3] SHENG_AWDL_DC = {SHENG_AWDL_RR_PTR, SHENG_AWDL_RR_SRV, SHENG_AWDL_RR_TXT};
   for (unsigned p = 0u; p < 3u; p++) {
     for (size_t cur = 0u; cur + 3u <= st->service_tlvs_len;) {
@@ -1062,9 +1080,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_push_service_tlvs(
       if (cur + rl > st->service_tlvs_len) break;
       if (sheng_awdl_svc_classify(st, st->service_tlvs + cur, &r, &name_len) == SHENG_AWDL_SVC_QUEUED &&
           r.rr == kPasses[p] &&
-          (sheng_awdl_svc_has(st->svc_name, name_len, "airplay", 7u) ||
-           sheng_awdl_svc_has(st->svc_name, name_len, "raop", 4u) ||
-           sheng_awdl_svc_has(st->svc_name, name_len, "airdrop", 7u))) {
+          sheng_awdl_svc_allowed(st->svc_name, name_len)) {
         total += sheng_awdl_svc_emit(st, &r, name_len, out + total, cap - total);
       }
       cur += rl;
