@@ -815,8 +815,10 @@ static int memBcmCompletionTest() {
     CHECK(gMemBcm.tier == 0 && gMemBcm.mc0Vote == 0 && gMemBcm.sh0Vote == 0 && gMemBcm.acvVote == 0);
     CHECK(!hostSharedHeld);
 
-    // 6. Three-command SH0 + MC0 + ACV perfmode (BIT(3) = 8 on SM8550) encoding and snapshot export.
+    // 6. Three-command SH0 + MC0 + ACV perfmode (BIT(3) = 8 on SM8550), per-VCD commit grouping, and snapshot export.
     gMemBcm.acv = {0x30000u, 0u, 0, 2, true};
+    const uint32_t cmd0DataIdx = (tcsBase + gMemBcm.layout.cmd_data) / 4;
+    const uint32_t cmd1DataIdx = (tcsBase + gMemBcm.layout.cmd_stride + gMemBcm.layout.cmd_data) / 4;
     const uint32_t cmd2DataIdx = (tcsBase + 2u * gMemBcm.layout.cmd_stride + gMemBcm.layout.cmd_data) / 4;
     const uint32_t cmd2StatusIdx = (tcsBase + 2u * gMemBcm.layout.cmd_stride + gMemBcm.layout.cmd_data + 4u) / 4;
     rsc[irqStatusIdx] = 0u;
@@ -829,13 +831,36 @@ static int memBcmCompletionTest() {
     CHECK(applyMemBcmTier(2));
     CHECK(gSleepCalls == 0 && gDelayCalls == 0);
     CHECK(gMemBcm.tier == 2 && gMemBcm.acvVote == 8u);
+    CHECK((rsc[cmd0DataIdx] & (1u << 30)) != 0u);
+    CHECK((rsc[cmd1DataIdx] & (1u << 30)) != 0u);
     CHECK(rsc[cmd2DataIdx] == ((1u << 30) | (1u << 29) | 8u));
     CHECK(applyMemBcmTier(1));
     CHECK(gMemBcm.tier == 1 && gMemBcm.acvVote == 0u);
-    CHECK(rsc[cmd2DataIdx] == ((1u << 30) | (1u << 29)));
+    CHECK(rsc[cmd2DataIdx] == (1u << 30));
     CHECK(applyMemBcmTier(0));
     CHECK(gMemBcm.tier == 0 && gMemBcm.acvVote == 0u);
     CHECK(rsc[cmd2DataIdx] == (1u << 30));
+    // 6b. Per-VCD commit grouping: when SH0 and MC0 share one VCD, only MC0 sets commit bit 30.
+    gMemBcm.sh0.vcd = 1;
+    gMemBcm.mc0.vcd = 1;
+    gMemBcm.acv.vcd = 2;
+    CHECK(applyMemBcmTier(2));
+    CHECK((rsc[cmd0DataIdx] & (1u << 30)) == 0u);
+    CHECK((rsc[cmd1DataIdx] & (1u << 30)) != 0u);
+    CHECK((rsc[cmd2DataIdx] & (1u << 30)) != 0u);
+    CHECK(applyMemBcmTier(0));
+    // 6c. Monotonic thermalCapPercent boundary checks (89999/90000/90001/92500/95000).
+    CHECK(thermalCapPercent(kThermalNone, true) == 100u);
+    CHECK(thermalCapPercent(89999, false) == 100u);
+    CHECK(thermalCapPercent(89999, true) == 75u);
+    CHECK(thermalCapPercent(90000, false) == 75u);
+    CHECK(thermalCapPercent(90001, false) == 75u);
+    CHECK(thermalCapPercent(92500, false) == 63u);
+    CHECK(thermalCapPercent(95000, false) == 50u);
+    CHECK(thermalCapPercent(99000, false) == 50u);
+    CHECK(thermalCapPercent(90000, false) >= thermalCapPercent(90001, false));
+    CHECK(thermalCapPercent(90001, false) >= thermalCapPercent(92500, false));
+    CHECK(thermalCapPercent(92500, false) >= thermalCapPercent(95000, false));
     snapshotMemBcm();
     CHECK(field(lineFor(snapshot(), "mem_bcm "), "acv_vote") == 0u);
     CHECK(!hostSharedHeld);
@@ -1103,6 +1128,20 @@ static int thermalDeratingTest() {
     CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
     CHECK(field(lineFor(text, "l3 "), "vote_khz") == 300000);
     CHECK(gMemBcm.tier == 0);
+
+    // Direct 95 C active thermal ceiling (thermalCapPercent == 50%) with pressure level 0:
+    // caps d2 <= 50% of 2995.2 MHz (1209.6 MHz) after 64 ms downNs while keeping d0 at 768 MHz floor.
+    sheng_thermal_pressure_level = 0;
+    native_thermal_now[0] = 95000;
+    native_thermal_now[2] = 95000;
+    gBusySchedule.assign(8, {950, 950, 950, 950, 950, 950, 950, 950});
+    gSleepCalls = 0;
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    text = snapshot();
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 1209600);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
 
     gMemBcm = {};
     cleanup();
