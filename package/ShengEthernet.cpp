@@ -549,6 +549,21 @@ public:
         memcpy(out->bytes, address, sizeof address);
         return kIOReturnSuccess;
     }
+    IOReturn getChecksumSupport(UInt32 *checksumMask, UInt32 checksumFamily, bool isOutput) override {
+        if (!checksumMask) return kIOReturnBadArgument;
+        *checksumMask = 0;
+        if (isAwdl || checksumFamily != kChecksumFamilyTCPIP) return kIOReturnUnsupported;
+        uint32_t hwCsum = 1;
+        PE_parse_boot_argn("wifi-hw-csum", &hwCsum, sizeof hwCsum);
+        if (!hwCsum) return kIOReturnUnsupported;
+        // WCN7850 verifies IPv4 + L4 checksums on RX (CHECKSUM_UNNECESSARY) and computes
+        // TCP/UDP IPv4/IPv6 checksums in TCL on TX (CHECKSUM_PARTIAL). Leave 20 B IPv4 header
+        // checksum in XNU on TX so non-L4 and software-fallback frames never carry zero IP sums.
+        *checksumMask = isOutput
+            ? static_cast<UInt32>(kChecksumTCP | kChecksumUDP | kChecksumTCPIPv6 | kChecksumUDPIPv6)
+            : static_cast<UInt32>(kChecksumIP | kChecksumTCP | kChecksumUDP | kChecksumTCPIPv6 | kChecksumUDPIPv6);
+        return kIOReturnSuccess;
+    }
     IOReturn enable(IONetworkInterface *) override {
         enabled = true;
         link(isAwdl ? (gAwdlOutput && gAwdlLink) : (!gWifiOutput || gWifiLink));
@@ -576,9 +591,16 @@ public:
         return ENOBUFS;
     }
 #ifndef SHENG_WIFI_TX_HOST_TEST
+    uint64_t linkSpeedBps = 1000ULL * 1000 * 1000;
     void link(bool up) {
-        if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 1000ULL * 1000 * 1000);
+        if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, linkSpeedBps);
         else setLinkStatus(kIONetworkLinkValid, nullptr);
+    }
+    void updateSpeed(uint64_t bps) {
+        const uint64_t clamped = bps > 1000ULL * 1000 * 1000 ? bps : 1000ULL * 1000 * 1000;
+        if (clamped == linkSpeedBps) return;
+        linkSpeedBps = clamped;
+        if (enabled && gWifiLink) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, linkSpeedBps);
     }
     ifnet_t bsdIfnet() const {return interface ? interface->getIfnet() : nullptr;}
     void copyAddress(uint8_t out[6]) const { memcpy(out, address, sizeof address); }
@@ -696,6 +718,11 @@ extern "C" void sheng_ethernet_wifi_link(bool up)
     gWifiLink = up;
     ShengEthernet *controller = gController;
     if (controller && controller->enabled) controller->link(up);
+}
+extern "C" void sheng_ethernet_wifi_speed(uint64_t bps)
+{
+    ShengEthernet *controller = gController;
+    if (controller) controller->updateSpeed(bps);
 }
 // The interface's ifnet: none until the network configuration has named the interface (IONetworkStack attaches it then).
 extern "C" ifnet_t sheng_ethernet_ifnet(void)

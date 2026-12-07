@@ -52,6 +52,7 @@ static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the 
 extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)(unsigned long, void *),
                                            int (*kernelRequest)(unsigned long, void *, void *, uint32_t));
 extern "C" void sheng_ethernet_wifi_link(bool up);
+extern "C" void sheng_ethernet_wifi_speed(uint64_t bps);
 extern "C" ifnet_t sheng_ethernet_ifnet(void);
 #else
 #define SHENG_WIFI_ETHERNET 0
@@ -156,6 +157,7 @@ uint32_t gRxBatchSizes[7];   // batches of 1, 2-3, 4-7, 8-15, 16-31, 32-63 and 6
 uint32_t gTxRefused;         // frames the module's transmit queue did not take
 // log-wifi=1: the time each stage of a received frame takes on the WiFi thread (mach time units) and the order of TCP segments.
 bool gRxProfile;
+bool gHwCsum = true;
 struct { uint64_t alloc, copy, input; } gRxTime;
 struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;   // input thread stalls (check_input)   // frames handed to the stack, refused ones and the last refusal
 int gAssocResult = kAssocPending;
@@ -293,7 +295,11 @@ void on_link_lost(int reason) {
   post_link_down(true, reason);
 }
 void on_link_update(const nw_wifi_status *status) {
-  if (!gPower || gLinkSuppressed || status->state != NW_STA_UP || status->signal_dbm >= 0) return;
+  if (!gPower || gLinkSuppressed || status->state != NW_STA_UP) return;
+#if SHENG_WIFI_ETHERNET
+  if (status->tx_rate_100kbps) sheng_ethernet_wifi_speed(static_cast<uint64_t>(status->tx_rate_100kbps) * 100000ULL);
+#endif
+  if (status->signal_dbm >= 0) return;
   link_event event{}; event.rssi = status->signal_dbm;
   event.noise = static_cast<uint16_t>(-95); event.snr = status->signal_dbm > -95 ? status->signal_dbm + 95 : 0;
   post_event(kEvLinkChanged, &event, sizeof event);
@@ -434,7 +440,7 @@ mbuf_t allocate_rx(size_t length) {
     if (!gRxSpare) gRxSpare = __atomic_exchange_n(&gRxSpareParked, static_cast<mbuf_t>(nullptr), __ATOMIC_ACQ_REL);
     if (!gRxSpare) {
       unsigned chunks = 1;
-      if (!mbuf_allocpacket_list(16, MBUF_DONTWAIT, 2048, &chunks, &gRxSpare)) gRxBulkAllocations++;
+      if (!mbuf_allocpacket_list(64, MBUF_DONTWAIT, 2048, &chunks, &gRxSpare)) gRxBulkAllocations++;
     }
     if (gRxSpare) {
       mbuf_t packet = gRxSpare; gRxSpare = mbuf_nextpkt(packet);
@@ -460,7 +466,36 @@ void note_packet(void *context, size_t length, nw_packet_reader reader, bool out
     uint8_t frame[2000]; if (!reader(context, 0, frame, length)) note_frame(frame, length, out);
   } else note_frame(header, peek, out);
 }
-void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
+void apply_rx_csum(mbuf_t m, const uint8_t *frame, size_t held, size_t length, uint32_t csum_flags) {
+  if (!gHwCsum || !(csum_flags & NW_CSUM_RX_VALID) || held < 34) return;
+  const unsigned ethType = static_cast<unsigned>(frame[12]) << 8 | frame[13];
+  if (ethType == 0x0800u) {
+    const uint8_t *ip = frame + 14;
+    const unsigned ihl = static_cast<unsigned>(ip[0] & 0x0fu) * 4u;
+    const unsigned total = static_cast<unsigned>(ip[2]) << 8 | ip[3];
+    const unsigned frag = (static_cast<unsigned>(ip[6]) << 8 | ip[7]) & 0x3fffu;
+    if ((ip[0] >> 4) != 4u || ihl != 20u || frag != 0u || total < 20u || 14u + total > length) return;
+    const uint8_t proto = ip[9];
+    if (proto == 6u && total >= 40u) {
+      mbuf_set_csum_performed(m, MBUF_CSUM_DID_IP | MBUF_CSUM_IP_GOOD | MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR, 0xffffu);
+    } else if (proto == 17u && total >= 28u && held >= 42u && (frame[40] | frame[41]) != 0u) {
+      mbuf_set_csum_performed(m, MBUF_CSUM_DID_IP | MBUF_CSUM_IP_GOOD | MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR, 0xffffu);
+    } else {
+      mbuf_set_csum_performed(m, MBUF_CSUM_DID_IP | MBUF_CSUM_IP_GOOD, 0u);
+    }
+  } else if (ethType == 0x86ddu && held >= 62u) {
+    const uint8_t *ip6 = frame + 14;
+    const unsigned plen = static_cast<unsigned>(ip6[4]) << 8 | ip6[5];
+    const uint8_t nh = ip6[6];
+    if ((ip6[0] >> 4) != 6u || 14u + 40u + plen > length) return;
+    if (nh == 6u && plen >= 20u) {
+      mbuf_set_csum_performed(m, MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR, 0xffffu);
+    } else if (nh == 17u && plen >= 8u && (frame[60] | frame[61]) != 0u) {
+      mbuf_set_csum_performed(m, MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR, 0xffffu);
+    }
+  }
+}
+void on_rx_packet_ex(void *context, size_t length, nw_packet_reader reader, uint32_t csum_flags) {
 #if SHENG_WIFI_ETHERNET
   if (!gIf) gIf = sheng_ethernet_ifnet();
 #endif
@@ -489,12 +524,12 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
   }
   if (done != length) { gRxNoBuffer++; mbuf_freem(m); return; }
   gRxTime.alloc += allocated - began; gRxTime.copy += rx_now() - allocated;
-  // What the frame is, read from the copy and not a second time from the module's buffer: that one is device memory, which this
-  // board maps uncached for the CPU. The first buffer holds the whole frame unless it took a chain.
+  // Classify and inspect headers from the cached mbuf copy. The first buffer holds the whole frame unless it took a chain.
   const uint8_t *frame = static_cast<const uint8_t *>(mbuf_data(m)); const size_t held = mbuf_len(m);
   note_frame(frame, held, false);
   if (gRxProfile) note_order(frame, held);
   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
+  apply_rx_csum(m, frame, held, length, csum_flags);
   // Deliver inbound Ethernet frames to /dev/bpf before stripping the 14-byte header: ifnet_input() does not call
   // bpf_tap_in(), and macOS IPConfiguration's arp_client_detect() reads router ARP replies through /dev/bpf (without
   // this tap, RouterARPTimedOut stalls IPv4 publish and status-bar Wi-Fi sync for 60 s). Lock-free early return when idle.
@@ -503,11 +538,12 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
   mbuf_setnextpkt(m, nullptr);
   if (gRxTail) mbuf_setnextpkt(gRxTail, m); else gRxHead = m;
   gRxTail = m; gRxPendingPackets++; gRxPendingBytes += static_cast<uint32_t>(length);
-  if (gRxPendingPackets >= 64) flush_rx();
+  if (gRxPendingPackets >= 128) flush_rx();
 }
+void on_rx_packet(void *context, size_t length, nw_packet_reader reader) { on_rx_packet_ex(context, length, reader, 0u); }
 int flat_read(void *context, size_t offset, void *destination, size_t length) { memcpy(destination, static_cast<uint8_t *>(context) + offset, length); return 0; }
-void on_rx(const uint8_t *eth, size_t length) { on_rx_packet(const_cast<uint8_t *>(eth), length, flat_read); }
-const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update };
+void on_rx(const uint8_t *eth, size_t length) { on_rx_packet_ex(const_cast<uint8_t *>(eth), length, flat_read, 0u); }
+const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update, on_rx_packet_ex };
 
 // ---- the interface ----
 #endif
@@ -536,14 +572,26 @@ errno_t if_output(ifnet_t ifp, mbuf_t m) {
     // ownership of m to nw_wifi_tx_packet().
     if (ifp) bpf_tap_out(ifp, DLT_EN10MB, m, nullptr, 0);
 #endif
+    uint32_t csumFlags = 0;
+    if (gHwCsum) {
+      mbuf_csum_request_flags_t req = 0;
+      uint32_t val = 0;
+      mbuf_get_csum_requested(m, &req, &val);
+      if (req & MBUF_CSUM_REQ_TCP) csumFlags |= NW_CSUM_TX_TCP4;
+      if (req & MBUF_CSUM_REQ_UDP) csumFlags |= NW_CSUM_TX_UDP4;
+      if (req & MBUF_CSUM_REQ_TCPIPV6) csumFlags |= NW_CSUM_TX_TCP6;
+      if (req & MBUF_CSUM_REQ_UDPIPV6) csumFlags |= NW_CSUM_TX_UDP6;
+    }
     // A refused frame is counted (the traffic line shows the count); the first ones are also written out.
-    int result = nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release);
+    int wakeNeeded = 0;
+    int result = nw_wifi_tx_packet_ex(m, length, mbuf_read, mbuf_release, csumFlags, &wakeNeeded);
     if (result) {
       if (gTxRefused++ < 8) log(6, "wifi-net: a frame was dropped (queue full)");
       error = wifi_tx_errno(result);
     } else {
       if (ifp) ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(length), 0);
-      sheng_wifi_wake(); return 0;
+      if (wakeNeeded) sheng_wifi_wake();
+      return 0;
     }
   }
   mbuf_freem(m);
@@ -1101,6 +1149,9 @@ void trafficLog(void *, wait_result_t) {
           static_cast<unsigned long long>(control.accepted), static_cast<unsigned long long>(control.dispatched), control.last_operation, control.last_status);
     }
     if (st.state != NW_STA_UP) continue;
+#if SHENG_WIFI_ETHERNET
+    if (st.tx_rate_100kbps) sheng_ethernet_wifi_speed(static_cast<uint64_t>(st.tx_rate_100kbps) * 100000ULL);
+#endif
     check_input(); if (second % 10 == 0) log_traffic();
   }
 }
@@ -1168,6 +1219,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   memcpy(gMac, mac, 6);
   gGrp = lck_grp_alloc_init("wifi-net", LCK_GRP_ATTR_NULL); gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);
   { uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics); gRxProfile = diagnostics != 0; }
+  { uint32_t hwCsum = 1; PE_parse_boot_argn("wifi-hw-csum", &hwCsum, sizeof hwCsum); gHwCsum = hwCsum != 0; }
 #if SHENG_WIFI_ETHERNET
   (void)if_event_stub;
   // ShengEthernet starts with the late probes, long before the module's firmware is up; it is waited for a little all the same.

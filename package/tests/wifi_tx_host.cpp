@@ -12,15 +12,33 @@
 struct Packet {
     size_t length;
     int *releases;
+    uint32_t csum_req;
     uint8_t data[2001];
 };
 using mbuf_t = Packet *;
 using ifnet_t = int *;
 using errno_t = int;
 using UInt32 = unsigned;
+using mbuf_csum_request_flags_t = uint32_t;
+enum {
+    MBUF_CSUM_REQ_TCP     = 0x0002,
+    MBUF_CSUM_REQ_UDP     = 0x0004,
+    MBUF_CSUM_REQ_TCPIPV6 = 0x0020,
+    MBUF_CSUM_REQ_UDPIPV6 = 0x0040,
+};
+enum {
+    NW_CSUM_RX_VALID = 1u << 0,
+    NW_CSUM_TX_TCP4  = 1u << 1,
+    NW_CSUM_TX_UDP4  = 1u << 2,
+    NW_CSUM_TX_TCP6  = 1u << 3,
+    NW_CSUM_TX_UDP6  = 1u << 4,
+};
 
 static unsigned packets, bytes, errors, wakes, submissions, bpf_out_taps;
 static int tx_result;
+static int next_wake_needed = 1;
+static uint32_t last_tx_csum_flags;
+static bool gHwCsum = true;
 static mbuf_t queued;
 static void (*queued_release)(void *);
 static uint32_t gTxRefused;
@@ -31,6 +49,11 @@ enum { DLT_EN10MB = 1 };
 static size_t mbuf_pkthdr_len(mbuf_t packet) { return packet->length; }
 static size_t mbuf_len(mbuf_t packet) { return packet->length; }
 static void *mbuf_data(mbuf_t packet) { return packet->data; }
+static errno_t mbuf_get_csum_requested(mbuf_t packet, mbuf_csum_request_flags_t *request, uint32_t *value) {
+    if (request) *request = packet->csum_req;
+    if (value) *value = 0;
+    return 0;
+}
 static int mbuf_copydata(mbuf_t packet, size_t offset, size_t length, void *destination) {
     memcpy(destination, packet->data + offset, length);
     return 0;
@@ -51,8 +74,11 @@ static void ifnet_stat_increment_out(ifnet_t interface, uint32_t count, uint32_t
     bytes += length;
     errors += failures;
 }
-static int nw_wifi_tx_packet(void *context, size_t, int (*)(void *, size_t, void *, size_t), void (*release)(void *)) {
+static int nw_wifi_tx_packet_ex(void *context, size_t, int (*)(void *, size_t, void *, size_t), void (*release)(void *),
+                                uint32_t csum_flags, int *wake_needed) {
     ++submissions;
+    last_tx_csum_flags = csum_flags;
+    if (wake_needed) *wake_needed = tx_result ? 0 : next_wake_needed;
     if (tx_result) return tx_result;
     queued = static_cast<mbuf_t>(context);
     queued_release = release;
@@ -83,8 +109,8 @@ struct ShengEthernet : Controller {
 #include "../ShengEthernet.cpp"
 };
 
-static mbuf_t make_packet(size_t length, int *releases) {
-    return new Packet{length, releases, {}};
+static mbuf_t make_packet(size_t length, int *releases, uint32_t csum_req = 0) {
+    return new Packet{length, releases, csum_req, {}};
 }
 
 int main() {
@@ -146,12 +172,25 @@ int main() {
     CHECK(rc == ENOBUFS && releases == 1);
 
     tx_result = 0;
+    next_wake_needed = 0;
     releases = 0;
-    rc = if_output(nullptr, make_packet(60, &releases));
-    CHECK(rc == 0 && releases == 0);
+    const unsigned wakes_before_edge = wakes;
+    rc = if_output(nullptr, make_packet(60, &releases, MBUF_CSUM_REQ_TCP | MBUF_CSUM_REQ_UDPIPV6));
+    CHECK(rc == 0 && releases == 0 && wakes == wakes_before_edge);
+    CHECK(last_tx_csum_flags == (NW_CSUM_TX_TCP4 | NW_CSUM_TX_UDP6));
     queued_release(queued);
     queued = nullptr;
     CHECK(releases == 1);
+
+    gHwCsum = false;
+    next_wake_needed = 1;
+    releases = 0;
+    rc = if_output(nullptr, make_packet(60, &releases, MBUF_CSUM_REQ_TCP));
+    CHECK(rc == 0 && releases == 0 && last_tx_csum_flags == 0u && wakes == wakes_before_edge + 1);
+    queued_release(queued);
+    queued = nullptr;
+    CHECK(releases == 1);
+    gHwCsum = true;
 
     gWifiOutput = nullptr;
     releases = 0;

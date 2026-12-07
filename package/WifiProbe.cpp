@@ -630,7 +630,7 @@ void endpointLinkSetup(uint64_t sinkAddress) {
 // ---- Stage 6: the WiFi module (Ath12kWifi) on this board. It does its own chip power-up, MHI boot, QRTR/QMI and driver start; the board provides
 // register access, configuration space, DMA memory from the endpoint's SMMU window, Data firmware files, a clock and a log.
 // The block table is allocated once, at the first start (a static table would sit in the kernel's __DATA).
-constexpr unsigned kArenaBlocks = 16384;
+constexpr unsigned kArenaBlocks = 32768;
 struct Arena {uint8_t *va; uint64_t iova; size_t bytes; struct Block {uint32_t off, size; bool used;} *blocks; unsigned count; size_t used, peak; unsigned failures;} gArena;
 bool arenaInit() {
     if (&native_ufs_extra_va == nullptr || !native_ufs_extra_va || !native_ufs_extra_bytes) return false;
@@ -1218,6 +1218,7 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     board.bar = const_cast<uint32_t *>(m); board.bar_len = barBytes; board.device_id = (uint16_t)(gCfg[0] >> 16); board.msi_cap = (uint16_t)gMsiCap; board.irq_base = 1000;
     board.cfg_read = pCfgRead; board.cfg_write = pCfgWrite; board.msi_target = pMsiTarget; board.map_phys = nullptr;
     board.diagnostics = diagnostics;   // log-wifi=1: the module also asks the firmware for its receive statistics ("wifi: fw stats" lines)
+    { uint32_t mrrs = 512; PE_parse_boot_argn("wifi-mrrs", &mrrs, sizeof mrrs); board.pci_mrrs = static_cast<uint16_t>(mrrs); }
     // the board's address window for the endpoint to reach sleep clock and sibling blocks is already set up by the earlier stages
     st[0] = 20;
     Fw firmware{};
@@ -1251,7 +1252,7 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
             if (gMsiAttached) {const unsigned wait = nw_wifi_wait_ms(1000); if (wait) msiWait(wait);}
             else IOSleep(1);
             sliceStarted = pNowNs();
-        } else if (pNowNs() - sliceStarted >= 2000000) {
+        } else if (pNowNs() - sliceStarted >= 4000000) {
             // Let ready network/input threads run between sustained batches.
             // This checks pending preemption without adding a fixed sleep.
             thread_yield_to_preemption(); yields++; sliceStarted = pNowNs();
