@@ -55,6 +55,7 @@ volatile int32_t native_thermal_limit[3][8];
 uint64_t sheng_cpu_idle_mach(int cpu) __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
 void sheng_thermal_level_tick(void) __attribute__((weak_import));
 void sheng_thermal_probe(void);
 void sheng_thermal_sample(void);
@@ -205,11 +206,16 @@ void publishBoostSnapshot(uint32_t sampleCount) {
         gBoostSnap.cpu_mc[d] = native_thermal_now[THERMAL_GROUP_CPU_D0 + d];
         gBoostSnap.lmh_pending[d] = native_thermal_lmh[d][7];
     }
+    gBoostSnap.gpu_mc = native_thermal_now[THERMAL_GROUP_GPU];
+    gBoostSnap.mem_mc = native_thermal_mc[1][9];
+    gBoostSnap.pressure_level = &sheng_thermal_pressure_level
+        ? __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE) : 0u;
     IOLockUnlock(gBoostLock);
 }
 
 void samplerThread(void *, wait_result_t) {
     bool wasSleeping = false;
+    unsigned tickAccumMs = 500u;
     for (;;) {
         const uint32_t sleeping = readSleeping();
         const uint32_t panelOff = readPanelOff();
@@ -222,6 +228,7 @@ void samplerThread(void *, wait_result_t) {
         if (wasSleeping) {
             wasSleeping = false;
             gLastAbs = 0;
+            tickAccumMs = 500u;
         }
         IOSleep(period);
         if (readSleeping()) {
@@ -229,7 +236,11 @@ void samplerThread(void *, wait_result_t) {
             continue;
         }
         sheng_thermal_sample();
-        if (sheng_thermal_level_tick) sheng_thermal_level_tick();
+        tickAccumMs += period;
+        if (tickAccumMs >= 500u) {
+            tickAccumMs = 0u;
+            if (sheng_thermal_level_tick) sheng_thermal_level_tick();
+        }
     }
 }
 

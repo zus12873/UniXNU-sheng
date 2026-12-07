@@ -1925,6 +1925,7 @@ volatile uint32_t native_gpu_dcvs_windows[8];
 volatile uint32_t native_gpu_dcvs_extra[5];
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
+uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
 extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
@@ -2048,9 +2049,9 @@ void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
     const ShengGpuDcvsConfig baseCfg = sheng_gpu_dcvs_make_config(
         bootArg("gpu-dcvs-min", 3),
-        bootArg("gpu-dcvs-active-min", 6),
+        bootArg("gpu-dcvs-active-min", 3),
         bootArg("gpu-dcvs-idle-ms", 400),
-        bootArg("gpu-dcvs-display-wake", 1) != 0,
+        bootArg("gpu-dcvs-display-wake", 0) != 0,
         bootArg("gpu-dcvs-max-c", 95),
         bootArg("gpu-dcvs-hyst-c", 5));
     ShengGpuDcvsConfig cfg = baseCfg;
@@ -2067,7 +2068,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     uint64_t runNs = 0, winBusy = 0, winNs = 0, atLevel[kGpuTop + 1] = {};
     ShengGpuDcvsState dcvsState = {};
     unsigned hold = 0;
-    unsigned span = bootArg("gpu-dcvs-span", 1);
+    unsigned span = bootArg("gpu-dcvs-span", 3);
     if (span < 1) span = 1;
     if (span > kGpuSpanMax) span = kGpuSpanMax;
     const unsigned keep = span > 1 ? kGpuKeep : 1;
@@ -2081,6 +2082,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
     auto gpuSubmits = []() -> uint32_t {
+        if (&native_adreno_submit_count) return native_adreno_submit_count();
         if (!&native_adreno_method_stats) return 0;
         return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0] + native_adreno_method_stats[21][0];
     };
