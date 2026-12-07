@@ -710,9 +710,13 @@ uint64_t pNowNs() {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_ti
 uint64_t pBootNs() {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &ns); return ns;}
 void pBusyDelayUs(unsigned int us) { IODelay(us); }
 uint64_t pNow() {return pNowNs() / 1000000;}
-void pSleep(unsigned ms) {IOSleep(ms);}
 volatile uint32_t gMsiPending;
 bool gMsiAttached;
+void msiWait(unsigned ms);
+void pSleep(unsigned ms) {
+    if (gMsiAttached && ms > 0) msiWait(ms);
+    else IOSleep(ms);
+}
 void pPoll() {
     nw_wifi_irq_mode(gMsiAttached);
     const uint32_t pending = __atomic_exchange_n(&gMsiPending, 0u, __ATOMIC_ACQ_REL);
