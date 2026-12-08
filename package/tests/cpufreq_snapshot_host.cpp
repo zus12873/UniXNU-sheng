@@ -122,6 +122,7 @@ void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) {
 static int gGoldShedBootArg = -1;
 static int gD2ShedTurboBootArg = -1;
 static int gD0HidBoostBootArg = -1;
+static int gGameKneeBootArg = -1;
 
 static uint64_t gThermalSampleNsOverride = 0;
 static uint32_t gThermalPeriodMs = 100;
@@ -191,6 +192,12 @@ extern "C" int PE_parse_boot_argn(const char *name, void *out, int size) {
     if (std::strcmp(name, "cpufreq-d0-hid-boost") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
         if (gD0HidBoostBootArg < 0) return 0;
         const uint32_t v = static_cast<uint32_t>(gD0HidBoostBootArg);
+        std::memcpy(out, &v, sizeof v);
+        return 1;
+    }
+    if (std::strcmp(name, "cpufreq-game-knee") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
+        if (gGameKneeBootArg < 0) return 0;
+        const uint32_t v = static_cast<uint32_t>(gGameKneeBootArg);
         std::memcpy(out, &v, sizeof v);
         return 1;
     }
@@ -373,6 +380,7 @@ static void cleanup() {
     gGoldShedBootArg = -1;
     gD2ShedTurboBootArg = -1;
     gD0HidBoostBootArg = -1;
+    gGameKneeBootArg = -1;
     armcpu_cpu_init_completed = 1;
     gRecCoreCalls.store(0u, std::memory_order_relaxed);
     gLastRecCoreMask.store(SHENG_CPU_MASK_ALL, std::memory_order_relaxed);
@@ -2229,6 +2237,113 @@ static int d0HidBoostTest() {
     return 0;
 }
 
+static int gameKneePolicyTest() {
+    // SM8550-representative LUTs for d0, d1, d2, and L3 (L * 19.2 MHz).
+    const unsigned d0L[] = {16, 40, 64, 72, 80, 105};                   // 307.2, 768, 1228.8, 1382.4, 1536, 2016 MHz
+    const unsigned d1L[] = {26, 86, 93, 100, 107, 114, 121, 146};       // 499.2, 1651.2, 1785.6, 1920, 2054.4, 2188.8, 2323.2, 2803.2 MHz
+    const unsigned d2L[] = {44, 100, 110, 121, 131, 154};               // 844.8, 1920, 2112, 2323.2, 2515.2, 2956.8 MHz
+    const unsigned l3L[] = {20, 60, 70, 80, 105};                       // 384, 1152, 1344, 1536, 2016 MHz
+    auto setup = [&](int gameKneeArg = -1, int32_t tempMc = 75000) {
+        cleanup();
+        initWindows();
+        for (unsigned i = 0; i < 6; ++i) gWindows[0][0x100 / 4 + i] = lutRow(d0L[i]);
+        gWindows[0][0x100 / 4 + 6] = lutRow(d0L[5]);
+        gWindows[0][0x20 / 4] = 105;
+        for (unsigned i = 0; i < 8; ++i) gWindows[1][0x100 / 4 + i] = lutRow(d1L[i]);
+        gWindows[1][0x100 / 4 + 8] = lutRow(d1L[7]);
+        gWindows[1][0x20 / 4] = 146;
+        for (unsigned i = 0; i < 6; ++i) gWindows[2][0x100 / 4 + i] = lutRow(d2L[i]);
+        gWindows[2][0x100 / 4 + 6] = lutRow(166, 1);                    // 3187.2 MHz turbo
+        gWindows[2][0x100 / 4 + 7] = lutRow(166);
+        gWindows[2][0x20 / 4] = 154;
+        for (unsigned i = 0; i < 5; ++i) gWindows[3][0x100 / 4 + i] = lutRow(l3L[i]);
+        gWindows[3][0x100 / 4 + 5] = lutRow(l3L[4]);
+        gWindows[3][0x20 / 4] = 105;
+        std::memset((void *)native_thermal_info, 0, sizeof native_thermal_info);
+        std::memset((void *)native_thermal_over, 0, sizeof native_thermal_over);
+        std::memset((void *)native_thermal_lmh, 0, sizeof native_thermal_lmh);
+        std::memset((void *)native_hid_input_events, 0, sizeof native_hid_input_events);
+        std::memset((void *)native_keyboard_hid_stats, 0, sizeof native_keyboard_hid_stats);
+        native_thermal_info[0] = 2;
+        native_thermal_info[1] = 1;
+        for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = tempMc;
+        gThermalPressureLevel = 0;
+        gThermalMemMc = kThermalNone;
+        gAdrenoSubmitExtra = 0;
+        gIncrementSubmitOnSleep = true;
+        gGameKneeBootArg = gameKneeArg;
+        gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+        gHostPrimeRole.store(3u, std::memory_order_relaxed);
+        sheng_gpu_busy_pm = 880u;
+        configure(4, 0, 0, 1, 0, 0, 0, 0);
+        sheng_cpufreq_probe();
+    };
+    auto runN = [&](std::array<uint32_t, 8> busy, unsigned n, bool withHidClicks = false) {
+        gBusySchedule.assign(n, busy);
+        gSleepCalls = 0;
+        gSleepGated = false;
+        gOnSleepStep = withHidClicks ? std::function<void(size_t)>([](size_t) {
+            native_keyboard_hid_stats[1] = native_keyboard_hid_stats[1] + 1;
+        }) : nullptr;
+        try { governorThread(nullptr, 0); } catch (const StopSampler &) {}
+        gOnSleepStep = nullptr;
+        return snapshot();
+    };
+
+    // 1. Sustained GPU-bound AAA (gpu_busy_pm=880, cool 75 C, even with continuous gaming HID input & cpufreq-boost=1):
+    //    engages efficiency knee -> d2=2515.2 MHz (no turbo), d1=2054.4 MHz, L3=1344 MHz.
+    setup(-1, 75000);
+    std::string text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 10, true);
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2515200);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2054400);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1344000);
+
+    // 2. Warm/hot GPU-bound AAA (90 C on d1/d2): steps down smoothly to d2=2112 MHz, d1=1785.6 MHz, L3=1152 MHz.
+    setup(-1, 90000);
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 10, false);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2112000);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 1785600);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1152000);
+
+    // 3. Desktop burst & HID_FULL non-regression (!active_gpu_render, low GPU busy):
+    //    d2 reaches full 2956.8 MHz (or 3187.2 MHz turbo when single-Gold), d1=2803.2 MHz, L3=2016 MHz, d0 HID=1536 MHz.
+    setup(-1, 70000);
+    gHostGpuRenderActive.store(false, std::memory_order_relaxed);
+    gHostPrimeRole.store(2u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 80u;
+    gIncrementSubmitOnSleep = false;
+    text = runN({100, 100, 100, 100, 100, 100, 100, 950}, 10, true);
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1536000);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 2016000);
+
+    // 4. CPU-bound 3D game non-regression (has_gpu_render=true, gpu_busy_pm=350 < 650):
+    //    game knee stays OFF -> d2 holds full 2956.8 MHz and L3 stays uncapped at 2016 MHz.
+    setup(-1, 75000);
+    sheng_gpu_busy_pm = 350u;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12, false);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 2016000);
+
+    // 5. Boot-arg rollback cpufreq-game-knee=0 even at gpu_busy_pm=900:
+    //    game knee stays OFF -> d2 holds 2956.8 MHz and L3 stays 2016 MHz.
+    setup(0, 75000);
+    sheng_gpu_busy_pm = 900u;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12, false);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 2016000);
+
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    gHostPrimeRole.store(3u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 450u;
+    gIncrementSubmitOnSleep = false;
+    cleanup();
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::string scenario(argv[1]);
@@ -2253,6 +2368,7 @@ int main(int argc, char **argv) {
     else if (scenario == "gold-shed-policy") result = goldShedPolicyTest();
     else if (scenario == "desktop-framing-no-choke") result = desktopFramingNoChokeTest();
     else if (scenario == "d0-hid-boost") result = d0HidBoostTest();
+    else if (scenario == "game-knee-policy") result = gameKneePolicyTest();
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;

@@ -330,6 +330,75 @@ static void test_gold_shed_policy(void)
     assert(st.active == 2u && st.stage2_clip_armed == 0u);
 }
 
+static void test_game_knee_policy(void)
+{
+    struct sheng_game_knee_state st = {0, 0};
+
+    /* Disabled resets state cleanly and never activates. */
+    assert(sheng_game_knee_update(&st, 0, 1, 900u) == 0);
+    assert(st.active == 0u && st.duty == 0u);
+
+    /* Desktop (!render_framing) or CPU-bound 3D game (gpu_busy_pm < 650): never engages. */
+    for (int i = 0; i < 20; ++i) assert(sheng_game_knee_update(&st, 1, 0, 950u) == 0);
+    assert(st.active == 0u && st.duty == 0u);
+    for (int i = 0; i < 20; ++i) assert(sheng_game_knee_update(&st, 1, 1, 649u) == 0);
+    assert(st.active == 0u && st.duty == 0u);
+
+    /* Sustained GPU-bound AAA (gpu_busy_pm >= 650): engages on tick 5 (duty reaches 10). */
+    for (int i = 0; i < 4; ++i) assert(sheng_game_knee_update(&st, 1, 1, 650u) == 0);
+    assert(sheng_game_knee_update(&st, 1, 1, 650u) == 1);
+    assert(st.active == 1u && st.duty == 10u);
+
+    /* Saturates at 16 and holds down to gpu_busy_pm >= 550 (hysteresis). */
+    for (int i = 0; i < 4; ++i) assert(sheng_game_knee_update(&st, 1, 1, 880u) == 1);
+    assert(st.duty == 16u);
+    for (int i = 0; i < 5; ++i) assert(sheng_game_knee_update(&st, 1, 1, 550u) == 1);
+    assert(st.active == 1u && st.duty == 16u);
+
+    /* Drops below 550 while still framing: decays -1/tick and exits at duty <= 3 (13 ticks). */
+    for (int i = 0; i < 12; ++i) assert(sheng_game_knee_update(&st, 1, 1, 549u) == 1);
+    assert(st.duty == 4u);
+    assert(sheng_game_knee_update(&st, 1, 1, 549u) == 0);
+    assert(st.active == 0u && st.duty == 3u);
+
+    /* Leaving game (!render_framing) decays faster (-2/tick) to exit cleanly. */
+    for (int i = 0; i < 6; ++i) (void)sheng_game_knee_update(&st, 1, 1, 900u);
+    assert(st.active == 1u && st.duty == 15u);
+    for (int i = 0; i < 5; ++i) assert(sheng_game_knee_update(&st, 1, 0, 900u) == 1);
+    assert(st.duty == 5u);
+    assert(sheng_game_knee_update(&st, 1, 0, 900u) == 0);
+    assert(st.active == 0u && st.duty == 3u);
+
+    /* Rollback disabled clears active latch immediately. */
+    for (int i = 0; i < 5; ++i) (void)sheng_game_knee_update(&st, 1, 1, 900u);
+    assert(st.active == 1u);
+    assert(sheng_game_knee_update(&st, 0, 1, 900u) == 0);
+    assert(st.active == 0u && st.duty == 0u);
+
+    /* Domain V/F efficiency-knee caps (d2 Prime X3, d1 Gold, d0 untouched). */
+    assert(sheng_game_knee_cap_khz(2u, 2956800u, 75000, 75000, 0, 1) == 2956800u);
+    assert(sheng_game_knee_cap_khz(2u, 2956800u, 75000, 75000, 1, 0) == 2956800u);
+    assert(sheng_game_knee_cap_khz(0u, 2016000u, 95000, 95000, 1, 1) == 2016000u);
+    assert(sheng_game_knee_cap_khz(2u, 2956800u, THERMAL_NONE, THERMAL_NONE, 1, 1) == 2515200u);
+    assert(sheng_game_knee_cap_khz(2u, 2956800u, 85999, 89999, 1, 1) == 2515200u);
+    assert(sheng_game_knee_cap_khz(2u, 2956800u, 86000, 80000, 1, 1) == 2323200u);
+    assert(sheng_game_knee_cap_khz(2u, 2956800u, 80000, 90000, 1, 1) == 2323200u); /* p_hot - 4 C = 86 C */
+    assert(sheng_game_knee_cap_khz(2u, 2956800u, 90000, 80000, 1, 1) == 2112000u);
+    assert(sheng_game_knee_cap_khz(2u, 2956800u, 94000, 80000, 1, 1) == 1920000u);
+    assert(sheng_game_knee_cap_khz(2u, 2956800u, 80000, 98000, 1, 1) == 1920000u); /* p_hot - 4 C = 94 C */
+    assert(sheng_game_knee_cap_khz(1u, 2803200u, 85999, 89999, 1, 1) == 2054400u);
+    assert(sheng_game_knee_cap_khz(1u, 2803200u, 86000, 80000, 1, 1) == 1920000u);
+    assert(sheng_game_knee_cap_khz(1u, 2803200u, 90000, 80000, 1, 1) == 1785600u);
+    assert(sheng_game_knee_cap_khz(1u, 2803200u, 94000, 80000, 1, 1) == 1651200u);
+
+    /* L3 knee cap: 0 uncapped when disabled/inactive, 1344 MHz < 82 C, 1152 MHz >= 82 C. */
+    assert(sheng_game_knee_l3_cap_khz(75000, 0, 1) == 0u);
+    assert(sheng_game_knee_l3_cap_khz(75000, 1, 0) == 0u);
+    assert(sheng_game_knee_l3_cap_khz(THERMAL_NONE, 1, 1) == 1344000u);
+    assert(sheng_game_knee_l3_cap_khz(81999, 1, 1) == 1344000u);
+    assert(sheng_game_knee_l3_cap_khz(82000, 1, 1) == 1152000u);
+}
+
 int main(void)
 {
     test_cpu_thermal_caps();
@@ -337,8 +406,9 @@ int main(void)
     test_d0_framing_cap();
     test_d1_lmh_cap();
     test_gold_shed_policy();
+    test_game_knee_policy();
     test_gpu_thermal_and_dcvs();
     test_snapshot_freshness();
-    printf("PASS: thermal_policy_host (CPU E-first shedding, ACK P curves, gold shed, DDR hyst, GPU DCVS & thermal ceiling)\n");
+    printf("PASS: thermal_policy_host (CPU E-first shedding, ACK P curves, gold shed, game knee, DDR hyst, GPU DCVS & thermal ceiling)\n");
     return 0;
 }

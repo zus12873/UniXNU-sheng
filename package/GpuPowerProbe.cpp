@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "BootLatencyTrace.h"
 #include "GpuDcvsPolicy.h"
+#include "GpuLlcc.h"
 #include "ShengPowerPolicy.h"
 #include "ShengScm.h"
 // Default-off, staged read-only observation of the Adreno power and clock state. `gpu-power=<n>`:
@@ -1667,9 +1668,80 @@ void ipiSelfTest() {
 }
 void startHeartbeatThread();
 void startGpuDcvs();
+// SM8550 GPU LLCC (SCID 9 Graphics 3,096 KiB + SCID 11 HTW 512 KiB + GBIF_SCACHE_CNTL0/1).
+// Boot-arg `gpu-llcc=1` (default ON; `gpu-llcc=0` rollback disables all LLCC/GBIF writes).
+extern "C" {
+volatile uint32_t native_gpu_llcc[SHENG_LLCC_TEL_COUNT];
+}
+ShengGpuLlccSliceState gLlccGpuState, gLlccHtwState;
+uint32_t gLlccReprograms;
+struct LlccMapCache {
+    static constexpr unsigned kCap = 20u;
+    uint64_t phys[kCap];
+    uintptr_t va[kCap];
+    OSSharedPtr<IOMemoryMap> maps[kCap];
+    unsigned count = 0u;
+    uintptr_t lookup(uint64_t addr, bool forWrite) {
+        const uint64_t page = addr & ~uint64_t(0xfffull);
+        const bool isBroadcast = page >= SHENG_LLCC_BROADCAST && page < SHENG_LLCC_BROADCAST + 0x200000ull;
+        const bool isBank = page >= SHENG_LLCC_BASE && page < SHENG_LLCC_BROADCAST;
+        if (forWrite && !isBroadcast) return 0u;
+        if (!isBroadcast && !isBank) return 0u;
+        for (unsigned i = 0u; i < count; ++i) {
+            if (phys[i] == page) return va[i];
+        }
+        if (count >= kCap) return 0u;
+        IODeviceMemory *mem = IODeviceMemory::withRange(page, 0x1000);
+        if (!mem) return 0u;
+        const IOOptionBits opts = kIOMapAnywhere | kIOMapInhibitCache | (isBroadcast ? 0u : kIOMapReadOnly);
+        maps[count] = OSSharedPtr<IOMemoryMap>(mem->map(opts), OSNoRetain);
+        mem->release();
+        if (!maps[count]) return 0u;
+        const uintptr_t baseVa = static_cast<uintptr_t>(maps[count]->getVirtualAddress());
+        phys[count] = page;
+        va[count] = baseVa;
+        ++count;
+        return baseVa;
+    }
+};
+int llccRead32(void *cookie, uint64_t phys, uint32_t *out) {
+    if (!cookie || !out || (phys & 3u)) return -1;
+    const uintptr_t base = static_cast<LlccMapCache *>(cookie)->lookup(phys, false);
+    if (!base) return -1;
+    *out = *reinterpret_cast<volatile uint32_t *>(base + (phys & 0xffcu));
+    return 0;
+}
+int llccWrite32(void *cookie, uint64_t phys, uint32_t value) {
+    if (!cookie || (phys & 3u)) return -1;
+    const uintptr_t base = static_cast<LlccMapCache *>(cookie)->lookup(phys, true);
+    if (!base) return -1;
+    *reinterpret_cast<volatile uint32_t *>(base + (phys & 0xffcu)) = value;
+    return 0;
+}
+int llccGpuRead32(void *, uint32_t regDword, uint32_t *out) {
+    return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuGpu, size_t(regDword) * 4u, out);
+}
+int llccGpuWrite32(void *, uint32_t regDword, uint32_t value) {
+    return gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuGpu, size_t(regDword) * 4u, value);
+}
+void llccBarrier(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
+void llccDelayUs(void *, unsigned us) { IODelay(us); }
+void gpuConfigureLlcc(bool restarting) {
+    static const char kArgGpuLlcc[] GP_RO_CONST = "gpu-llcc";
+    const bool enabled = bootArg(kArgGpuLlcc, 1) != 0;
+    if (restarting) {
+        const ShengGpuLlccIo io{nullptr, nullptr, nullptr, llccGpuRead32, llccGpuWrite32, llccBarrier, llccDelayUs};
+        (void)sheng_gpu_llcc_reprogram_on_restart(&io, enabled, &gLlccGpuState, &gLlccHtwState,
+                                                  &gLlccReprograms, native_gpu_llcc);
+        return;
+    }
+    LlccMapCache cache{};
+    const ShengGpuLlccIo io{&cache, llccRead32, llccWrite32, llccGpuRead32, llccGpuWrite32, llccBarrier, llccDelayUs};
+    sheng_gpu_llcc_configure(&io, enabled, &gLlccGpuState, &gLlccHtwState, &gLlccReprograms, native_gpu_llcc);
+}
 // hw_init (a6xx_gpu.c), A740 branches only, up to CP_SQE_INSTR_BASE; OOB GPU_SET is already held (mode 8). The restart after a hang runs
 // it again, as a6xx_recover's msm_gpu_hw_init does.
-void gpuHwInit() {
+void gpuHwInit(bool restarting = false) {
     gpuWr(A740_GBIF_HALT, 0); (void)gpuRd(A740_GBIF_HALT);
     gpuWr(A740_RBBM_GBIF_HALT, 0); (void)gpuRd(A740_RBBM_GBIF_HALT);
     gpuWr(A740_RBBM_SECVID_TSB_CNTL, 0);
@@ -1718,6 +1790,7 @@ void gpuHwInit() {
     gpuWr(A740_CP_APERTURE_CNTL_HOST, 0);           // PIPE_NONE
     gpuWr(A740_UCHE_MODE_CNTL, 3u << 21);
     gpuWr(A740_RBBM_NC_MODE_CNTL, 1);
+    gpuConfigureLlcc(restarting);
     // A7XX_INT_MASK: bits 1,6,7,8,9,15,17,20,22,23,24,25,28,29. Nothing services the GPU interrupt yet; status is polled.
     gpuWr(A740_RBBM_INT_0_MASK, 0x33d283c2);
     gpuWr64(A740_CP_SQE_INSTR_BASE, gGpuBuffers[0].iova);
@@ -1742,7 +1815,7 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     IODelay(100);
     gpuWr(A740_RBBM_SW_RESET_CMD, 0); (void)gpuRd(A740_RBBM_SW_RESET_CMD); IODelay(1);
     r[3] = gpuRd(A740_RBBM_STATUS);
-    gpuHwInit();
+    gpuHwInit(true);
     status = ring->restart(completed);
     if (status) return fail(3, status);
     gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8);
@@ -2061,6 +2134,8 @@ void gpuDcvsThread(void *, wait_result_t) {
         bootArg("gpu-dcvs-max-c", 95),
         bootArg("gpu-dcvs-hyst-c", 5));
     sheng_gpu_dcvs_set_display_wake_mode(&baseCfg, displayWakeMode);
+    static const char kArgCpussCap[] GP_RO_CONST = "gpu-dcvs-cpuss-cap";
+    sheng_gpu_dcvs_set_cpuss_thermal_cap(&baseCfg, bootArg(kArgCpussCap, 0) != 0);
     ShengGpuDcvsConfig cfg = baseCfg;
     gDcvsDisplayWake = cfg.display_wake;
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x23b0e), 0xff000000u);

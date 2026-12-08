@@ -285,6 +285,7 @@ uint32_t gEFloorKHz = 768000;
 unsigned gBoostMs, gFrameMs, gFramePct, gFramePctP, gFramePctPrime;
 bool gHidBoost = true;
 bool gD0HidBoost = true;
+bool gGameKneeEnabled = true;
 bool gBoostEnabled;
 bool gMemBcmEnabled = true;
 bool gThermalLegacy = false;
@@ -916,6 +917,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t d1ClipHoldNs = 0, d1ActiveHoldNs = 0;
     sheng_gold_shed_state goldShedSt = {};
     sheng_render_workload_state renderWorkloadSt = {};
+    sheng_game_knee_state gameKneeSt = {};
     uint32_t curRecMask = SHENG_CPU_MASK_ALL;
     for (;;) {
         if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
@@ -924,6 +926,7 @@ void governorThread(void *, wait_result_t) {
                 curRecMask = __atomic_load_n(&gAppliedRecMask, __ATOMIC_ACQUIRE);
                 goldShedSt = {};
                 renderWorkloadSt = {};
+                gameKneeSt = {};
                 wasSleeping = true;
             } else if (gMemBcm.ready && gMemBcm.inFlight) {
                 lockMemBcm();
@@ -949,6 +952,7 @@ void governorThread(void *, wait_result_t) {
             d1ActiveHoldNs = 0;
             goldShedSt = {};
             renderWorkloadSt = {};
+            gameKneeSt = {};
             curRecMask = __atomic_load_n(&gAppliedRecMask, __ATOMIC_ACQUIRE);
             haveSubmit = false;
             submits = gpuSubmitCount();
@@ -1061,17 +1065,20 @@ void governorThread(void *, wait_result_t) {
         const bool d2Clipped = d2ClippedNow || d1ClipHoldNs > 0;
         const bool hasRenderTelemetry = (&sheng_sched_has_active_gpu_render != nullptr);
         const bool hasGpuRender = hasRenderTelemetry && sheng_sched_has_active_gpu_render();
+        const uint32_t gpuBusyPm = (&sheng_gpu_busy_pm != nullptr)
+            ? __atomic_load_n(&sheng_gpu_busy_pm, __ATOMIC_RELAXED) : 0u;
         bool renderFraming = framing;
         if (hasRenderTelemetry) {
             const int primeCpu = (&sheng_edge_prime_cpu != nullptr) ? sheng_edge_prime_cpu : 7;
             const bool primeIsRender = (&sheng_sched_cpu_running_role != nullptr) &&
                 primeCpu >= 0 && sheng_sched_cpu_running_role(primeCpu) >= 3u;
-            const uint32_t gpuBusyPm = (&sheng_gpu_busy_pm != nullptr)
-                ? __atomic_load_n(&sheng_gpu_busy_pm, __ATOMIC_RELAXED) : 0u;
             renderFraming = sheng_render_workload_update(
                 &renderWorkloadSt, framing ? 1 : 0, hasGpuRender ? 1 : 0,
                 primeIsRender ? 1 : 0, gpuBusyPm) != 0;
         }
+        const int gameKneeAllow = (!gThermalLegacy && gGameKneeEnabled && !panelOff && powerMode != SHENG_PM_LOW_POWER) ? 1 : 0;
+        const bool gameKneeActive = sheng_game_knee_update(
+            &gameKneeSt, gameKneeAllow, (hasRenderTelemetry && renderFraming) ? 1 : 0, gpuBusyPm) != 0;
         if (renderFraming && busy[2] >= 500u) d1ActiveHoldNs = 250000000ull;
         else d1ActiveHoldNs = d1ActiveHoldNs > ns ? d1ActiveHoldNs - ns : 0;
         const uint32_t d1EffD2Busy = (renderFraming && d1ActiveHoldNs > 0 && busy[2] < 500u) ? 500u : (uint32_t)busy[2];
@@ -1170,7 +1177,7 @@ void governorThread(void *, wait_result_t) {
             const bool boostAllowed = policy.allow_turbo != 0 && gBoostEnabled && l.hasBoost &&
                 boostAdmitted(d, thermNowNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0,
                               &sheng_thermal_boost_snapshot ? &tsnap : nullptr, tsnapHave) &&
-                !d2MultiGoldRailBlock;
+                !d2MultiGoldRailBlock && !(gameKneeActive && d > 0u);
             const uint64_t boostBusyMin = (!gThermalLegacy && d == 2) ? 750ull : 900ull;
             if (boostAllowed && busy[d] >= boostBusyMin)
                 want = l.count;
@@ -1224,6 +1231,17 @@ void governorThread(void *, wait_result_t) {
                     if (want < prevWant || (want < cur[d] && curKHz > d1Cap)) thermalUrgent = true;
                 }
             }
+            if (gameKneeActive && d > 0u) {
+                const int32_t domMc = capSnap ? capSnap->cpu_mc[d] : kThermalNone;
+                const uint32_t gkCap = sheng_game_knee_cap_khz(
+                    d, l.khz[nonTurboMax], domMc, pHotMc, gGameKneeEnabled ? 1 : 0, 1);
+                if (gkCap < l.khz[nonTurboMax]) {
+                    const uint32_t prevWant = want;
+                    if (want > nonTurboMax) want = nonTurboMax;
+                    while (want > 0 && l.khz[want] > gkCap) --want;
+                    if (want < prevWant || (want < cur[d] && curKHz > gkCap)) thermalUrgent = true;
+                }
+            }
             if (want > cur[d]) {
                 cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
             } else if (want < cur[d]) {
@@ -1256,8 +1274,15 @@ void governorThread(void *, wait_result_t) {
                     voteL3();
                 }
             } else if (gL3Levels.count) {
-                const unsigned wantL3 = sheng_cpufreq_l3_target_index(gL3Levels.count, policy.l3_mode, maxBusyPm, framing ? 1 : 0);
-                const unsigned maxL3 = sheng_cpufreq_l3_target_index(gL3Levels.count, policy.l3_mode, 1000u, 1);
+                unsigned wantL3 = sheng_cpufreq_l3_target_index(gL3Levels.count, policy.l3_mode, maxBusyPm, framing ? 1 : 0);
+                unsigned maxL3 = sheng_cpufreq_l3_target_index(gL3Levels.count, policy.l3_mode, 1000u, 1);
+                const uint32_t gkL3Cap = sheng_game_knee_l3_cap_khz(pHotMc, gGameKneeEnabled ? 1 : 0, gameKneeActive ? 1 : 0);
+                if (gkL3Cap > 0u) {
+                    unsigned gkL3Max = 0u;
+                    while (gkL3Max + 1u < gL3Levels.count && gL3Levels.khz[gkL3Max + 1u] <= gkL3Cap) ++gkL3Max;
+                    if (wantL3 > gkL3Max) wantL3 = gkL3Max;
+                    if (maxL3 > gkL3Max) maxL3 = gkL3Max;
+                }
                 if (wantL3 > l3Cur) {
                     l3Cur = wantL3; l3DownNs = 0; setL3Level(l3Cur);
                 } else if (wantL3 < l3Cur) {
@@ -1430,6 +1455,10 @@ extern "C" void sheng_cpufreq_probe(void) {
     static const char kArgD0HidBoost[] CF_RO_CONST = "cpufreq-d0-hid-boost";
     PE_parse_boot_argn(kArgD0HidBoost, &d0HidBoost, sizeof(d0HidBoost));
     gD0HidBoost = (d0HidBoost != 0);
+    unsigned gameKneeEn = 1;
+    static const char kArgGameKnee[] CF_RO_CONST = "cpufreq-game-knee";
+    PE_parse_boot_argn(kArgGameKnee, &gameKneeEn, sizeof(gameKneeEn));
+    gGameKneeEnabled = (gameKneeEn != 0);
     PE_parse_boot_argn("cpufreq-frame-ms", &frameMs, sizeof(frameMs));
     gBoostMs = boostMs;
     PE_parse_boot_argn("cpufreq-frame-pct", &framePct, sizeof(framePct));

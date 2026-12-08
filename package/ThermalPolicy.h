@@ -176,6 +176,105 @@ static inline int sheng_render_workload_update(
     return st->active ? 1 : 0;
 }
 
+/* Sustained GPU-bound gaming detector for CPU/L3 efficiency-knee thermal-budget sharing.
+ *
+ * Distinct from CPU-bound 3D workloads (e.g. Minecraft at 100..450 pm GPU busy where Prime X3
+ * 2.96 GHz is the FPS limiter) and desktop/UI bursts (!has_gpu_render): engages only when a
+ * sustained non-WindowServer GPU renderer is active (render_framing != 0) AND GPU utilization
+ * stays high (gpu_busy_pm >= 650 to enter, >= 550 to hold across ~40 ms leaky-bucket window).
+ * During GPU-bound AAA rendering (e.g. Cyberpunk 2077 at 75..95% GPU busy), capping Prime X3 (d2),
+ * Gold (d1), and L3 to their SM8550 V/F efficiency knees keeps X3 from hitting 95.9 C and
+ * triggering harsh HW LMh cliffs (1.36 GHz on X3, 940 MHz on Gold) while sharing SoC thermal
+ * headroom with Adreno 740 @ 680 MHz. */
+struct sheng_game_knee_state {
+    uint8_t duty;
+    uint8_t active;
+};
+
+static inline int sheng_game_knee_update(
+    struct sheng_game_knee_state *st,
+    int enabled,
+    int render_framing,
+    uint32_t gpu_busy_pm)
+{
+    if (!st || !enabled) {
+        if (st) {
+            st->duty = 0u;
+            st->active = 0u;
+        }
+        return 0;
+    }
+    if (!render_framing) {
+        st->duty = st->duty > 2u ? (uint8_t)(st->duty - 2u) : 0u;
+        if (st->duty <= 3u) st->active = 0u;
+        return st->active ? 1 : 0;
+    }
+    const uint32_t thr = st->active ? 550u : 650u;
+    if (gpu_busy_pm >= thr) {
+        st->duty = (uint8_t)(st->duty + 2u > 16u ? 16u : st->duty + 2u);
+    } else if (st->duty > 0u) {
+        --st->duty;
+    }
+    if (!st->active && st->duty >= 10u) {
+        st->active = 1u;
+    } else if (st->active && st->duty <= 3u) {
+        st->active = 0u;
+    }
+    return st->active ? 1 : 0;
+}
+
+/* SM8550 V/F efficiency-knee ceiling for sustained GPU-bound rendering (d1 Gold, d2 Prime X3).
+ * Below 86 C: d2 <= 2515.2 MHz (~2.4-2.5 GHz knee), d1 <= 2054.4 MHz (~2.0-2.1 GHz knee).
+ * Above 86/90/94 C (using max(domain_mc, p_hot_mc - 4 C)): smooth step-down keeps X3/Gold out of HW LMh.
+ * Desktop bursts, pure CPU benchmarks, and CPU-bound 3D games (game_knee_active == 0) stay uncapped. */
+static inline uint32_t sheng_game_knee_cap_khz(
+    unsigned domain,
+    uint32_t non_turbo_max_khz,
+    int32_t domain_mc,
+    int32_t p_hot_mc,
+    int enabled,
+    int game_knee_active)
+{
+    if (!enabled || !game_knee_active) return non_turbo_max_khz;
+    int32_t eff_mc = domain_mc;
+    if (p_hot_mc != THERMAL_NONE) {
+        const int32_t adj = p_hot_mc - 4000;
+        if (eff_mc == THERMAL_NONE || adj > eff_mc) eff_mc = adj;
+    }
+    if (domain == 2u) {
+        if (non_turbo_max_khz < 2500000u) return non_turbo_max_khz;
+        uint32_t cap = 2515200u;
+        if (eff_mc != THERMAL_NONE) {
+            if (eff_mc >= 94000) cap = 1920000u;
+            else if (eff_mc >= 90000) cap = 2112000u;
+            else if (eff_mc >= 86000) cap = 2323200u;
+        }
+        return cap < non_turbo_max_khz ? cap : non_turbo_max_khz;
+    }
+    if (domain == 1u) {
+        if (non_turbo_max_khz < 2000000u) return non_turbo_max_khz;
+        uint32_t cap = 2054400u;
+        if (eff_mc != THERMAL_NONE) {
+            if (eff_mc >= 94000) cap = 1651200u;
+            else if (eff_mc >= 90000) cap = 1785600u;
+            else if (eff_mc >= 86000) cap = 1920000u;
+        }
+        return cap < non_turbo_max_khz ? cap : non_turbo_max_khz;
+    }
+    return non_turbo_max_khz;
+}
+
+/* L3 efficiency-knee cap during sustained GPU-bound rendering (cf. caihong PadCpuFreq.cpp:680-689).
+ * Returns 0 when uncapped; otherwise 1344 MHz (< 82 C) or 1152 MHz (>= 82 C). */
+static inline uint32_t sheng_game_knee_l3_cap_khz(
+    int32_t p_hot_mc,
+    int enabled,
+    int game_knee_active)
+{
+    if (!enabled || !game_knee_active) return 0u;
+    return (p_hot_mc != THERMAL_NONE && p_hot_mc >= 82000) ? 1152000u : 1344000u;
+}
+
 /* R6: LMh/load-reactive Gold (d1) anti-overvoltage cap protecting Prime X3 (d2) on shared VDD_APC1.
  * During active framing when Prime X3 (d2) is loaded (>= 750 pm), 4 busy Gold cores voting 2.80 GHz
  * blow VDD_APC1's HW LMh power/current budget and clip BOTH d1 (down to 1920-2188 MHz) and d2 (down

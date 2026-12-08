@@ -36,6 +36,7 @@ typedef struct {
     bool display_wake;          /* Enable display-wait early wake & boost */
     unsigned display_wake_mode; /* Tri-state policy: 0=off, 1=desktop-only (!active_gpu_render), 2=always */
     bool allow_boost;           /* Enable touch & wake boosts (false in LowPower / PanelOff) */
+    bool cpuss_thermal_cap;     /* Legacy rollback: apply CPUSS thermal_level 1/2 caps (default false) */
     int32_t max_mc;             /* GPU cooldown threshold (millidegrees C), default 95000 (95 C) */
     int32_t hyst_mc;            /* Thermal ramp band below max_mc (millidegrees C), default 5000 (5 C -> 90..95 C) */
     unsigned thermal_floor;     /* Lowest OPP thermal cooldown may drop to [1..floor] */
@@ -107,6 +108,7 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_make_config(
     cfg.display_wake = display_wake;
     cfg.display_wake_mode = display_wake ? SHENG_GPU_DISPLAY_WAKE_ALWAYS : SHENG_GPU_DISPLAY_WAKE_OFF;
     cfg.allow_boost = true;
+    cfg.cpuss_thermal_cap = false;
     cfg.max_mc = (int32_t)max_c * 1000;
     cfg.hyst_mc = (int32_t)hyst_c * 1000;
     cfg.thermal_floor = floor;
@@ -119,6 +121,12 @@ static inline void sheng_gpu_dcvs_set_display_wake_mode(ShengGpuDcvsConfig *cfg,
     if (mode > SHENG_GPU_DISPLAY_WAKE_ALWAYS) mode = SHENG_GPU_DISPLAY_WAKE_ALWAYS;
     cfg->display_wake_mode = mode;
     cfg->display_wake = (mode != SHENG_GPU_DISPLAY_WAKE_OFF);
+}
+
+static inline void sheng_gpu_dcvs_set_cpuss_thermal_cap(ShengGpuDcvsConfig *cfg, bool enabled)
+{
+    if (!cfg) return;
+    cfg->cpuss_thermal_cap = enabled;
 }
 
 /* Compute runtime effective DCVS config from boot defaults, power mode, panel-off state,
@@ -165,23 +173,27 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config_ex(
 
     if (thermal_level >= 1u) {
         cfg.display_wake = false;
-        if (thermal_level == 1u) {
-            if (cfg.max_level > 6u) cfg.max_level = 6u;
-        } else if (thermal_level == 2u) {
-            cfg.floor = 1u;
-            if (cfg.active_floor > 3u) cfg.active_floor = 3u;
-            if (cfg.max_level > 4u) cfg.max_level = 4u;
-            cfg.allow_boost = false;
-        } else if (thermal_level == 3u) {
+        if (thermal_level >= 3u) {
             cfg.floor = 1u;
             cfg.active_floor = 1u;
-            if (cfg.max_level > 2u) cfg.max_level = 2u;
+            if (thermal_level == 3u) {
+                if (cfg.max_level > 2u) cfg.max_level = 2u;
+            } else {
+                cfg.max_level = 1u;
+            }
             cfg.allow_boost = false;
-        } else {
-            cfg.floor = 1u;
-            cfg.active_floor = 1u;
-            cfg.max_level = 1u;
-            cfg.allow_boost = false;
+        } else if (cfg.cpuss_thermal_cap) {
+            /* Legacy rollback (gpu-dcvs-cpuss-cap=1): clamp GPU max_level on CPUSS Moderate/Heavy.
+             * By default (cpuss_thermal_cap=false), thermal_level <= 2 leaves Adreno 740 governed by
+             * its own GPU-die thermal curve (90.5..94.5 C ramp, >= 95 C cooldown to L1). */
+            if (thermal_level == 1u) {
+                if (cfg.max_level > 6u) cfg.max_level = 6u;
+            } else {
+                cfg.floor = 1u;
+                if (cfg.active_floor > 3u) cfg.active_floor = 3u;
+                if (cfg.max_level > 4u) cfg.max_level = 4u;
+                cfg.allow_boost = false;
+            }
         }
     }
 

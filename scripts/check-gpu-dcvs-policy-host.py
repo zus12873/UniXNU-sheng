@@ -127,17 +127,64 @@ void testThermalCooldownToL1AndPressureCeilings() {
     d = sheng_gpu_dcvs_decide(&effAuto, &in, &st);
     CHECK(d.want == 8 && !d.cooling_sample && !st.cooling);
 
-    // Multi-source thermal pressure ceilings: Moderate->L6, Heavy->L4, Trapping->L2, Sleeping->L1.
-    const unsigned expectedMax[5] = {8, 6, 4, 2, 1};
+    // Default decoupled mode (gpu-dcvs-cpuss-cap=0): thermal_level 1/2 (CPUSS Moderate/Heavy) do NOT
+    // clamp GPU max_level, leaving Adreno 740 governed by its own GPU-die thermal curve (90.5..95 C).
+    // Safety clamps at thermal_level >= 3 (Trapping->L2, Sleeping->L1) remain strictly enforced!
+    const unsigned decoupledMax[5] = {8, 8, 8, 2, 1};
     for (uint32_t lvl = 0; lvl <= 4; ++lvl) {
         const auto cfg = sheng_gpu_dcvs_effective_config(&base, SHENG_GPU_PM_HIGH_POWER, false, lvl);
-        CHECK(cfg.max_level == expectedMax[lvl]);
+        CHECK(cfg.max_level == decoupledMax[lvl]);
+        if (lvl <= 2) {
+            CHECK(cfg.floor == base.floor && cfg.active_floor == base.active_floor && cfg.allow_boost);
+        } else {
+            CHECK(cfg.floor == 1 && cfg.active_floor == 1 && !cfg.allow_boost);
+        }
+        ShengGpuDcvsState lst = {};
+        auto hi = makeIn(8);
+        hi.sum_busy = 14400000ull;
+        hi.gpu_mc = 88800; // realistic sustained AAA gaming GPU die temp (< 90.5 C)
+        auto res = sheng_gpu_dcvs_decide(&cfg, &hi, &lst);
+        CHECK(res.want == decoupledMax[lvl]);
+    }
+
+    // Even under thermal_level == 2 (decoupled), GPU's own die curve STILL ramps down (92 C) and cools to L1 (>= 95 C)!
+    {
+        const auto lvl2 = sheng_gpu_dcvs_effective_config(&base, SHENG_GPU_PM_AUTO, false, 2);
+        CHECK(lvl2.max_level == 8 && lvl2.thermal_floor == 1);
+        ShengGpuDcvsState lst = {};
+        auto hi = makeIn(8);
+        hi.sum_busy = 14400000ull;
+        hi.gpu_mc = 88800;
+        auto res = sheng_gpu_dcvs_decide(&lvl2, &hi, &lst);
+        CHECK(res.want == 8 && !res.warm_capped && !res.cooling_sample);
+        hi.gpu_mc = 92000;
+        res = sheng_gpu_dcvs_decide(&lvl2, &hi, &lst);
+        CHECK(res.want < 8 && res.warm_capped && !res.cooling_sample);
+        hi.gpu_mc = 95000;
+        res = sheng_gpu_dcvs_decide(&lvl2, &hi, &lst);
+        CHECK(res.want == 1 && res.cooling_sample && lst.cooling);
+        hi.gpu_mc = 90000;
+        res = sheng_gpu_dcvs_decide(&lvl2, &hi, &lst);
+        CHECK(res.want == 8 && !res.cooling_sample && !lst.cooling);
+    }
+
+    // Rollback mode (gpu-dcvs-cpuss-cap=1): restores legacy CPUSS pressure ceilings {8, 6, 4, 2, 1}.
+    auto legacyBase = base;
+    sheng_gpu_dcvs_set_cpuss_thermal_cap(&legacyBase, true);
+    CHECK(legacyBase.cpuss_thermal_cap);
+    const unsigned legacyMax[5] = {8, 6, 4, 2, 1};
+    for (uint32_t lvl = 0; lvl <= 4; ++lvl) {
+        const auto cfg = sheng_gpu_dcvs_effective_config(&legacyBase, SHENG_GPU_PM_HIGH_POWER, false, lvl);
+        CHECK(cfg.max_level == legacyMax[lvl]);
+        if (lvl == 2) {
+            CHECK(cfg.floor == 1 && cfg.active_floor == 3 && !cfg.allow_boost);
+        }
         ShengGpuDcvsState lst = {};
         auto hi = makeIn(8);
         hi.sum_busy = 14400000ull;
         hi.gpu_mc = 60000;
         auto res = sheng_gpu_dcvs_decide(&cfg, &hi, &lst);
-        CHECK(res.want == expectedMax[lvl]);
+        CHECK(res.want == legacyMax[lvl]);
     }
 }
 
