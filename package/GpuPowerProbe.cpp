@@ -1892,9 +1892,11 @@ void gpuStart() {
      if (!PE_parse_boot_argn("gpu-timeline", &timeline, sizeof timeline)) timeline = diag == 1;
      gRing.setTimeline(timeline != 0); gTimelineWanted = timeline != 0;}
     gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8);   // rbmemptr(bv_rptr)
-    // Normal/low work uses ring 1; requested high priorities use ring 0.
-    // Boot overrides: 0 one ring, 1 only low/background on ring 1, 2 normal work too.
-    {unsigned preempt = 2; PE_parse_boot_argn("gpu-preempt", &preempt, sizeof preempt); gPreemptWanted = preempt == 1 || preempt == 2; gPreemptMode = preempt == 2 ? 2 : 1;}
+    // Mode 1 (default, cf. SM8550/A740 xigua 0304bbc0): foreground interactive apps share Ring 0
+    // FIFO behind the compositor (eliminating Ring 1 preemption stalls and enabling scheduledPresent),
+    // while low/background work (priority=2/3) stays isolated on Ring 1.
+    // Boot overrides: 0 one ring, 1 low/background on ring 1 (default), 2 normal work on ring 1 too.
+    {unsigned preempt = 1; PE_parse_boot_argn("gpu-preempt", &preempt, sizeof preempt); gPreemptWanted = preempt == 1 || preempt == 2; gPreemptMode = preempt == 2 ? 2 : 1;}
     if (gPreemptWanted) {
         const IOReturn second = gRing1.attachSecondary(&rio, &cache, const_cast<uint8_t *>(gGpuCpu[9]), gGpuBuffers[9].bytes,
             gGpuBuffers[9].iova, const_cast<uint8_t *>(gGpuCpu[10]), gGpuBuffers[10].bytes, gGpuBuffers[10].iova);

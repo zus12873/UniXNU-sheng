@@ -1516,13 +1516,13 @@ static int eHeadroomPolicyTest() {
         return snapshot();
     };
 
-    // 1a. R11: During active framing (unclipped d2), d0 caps at 1344 MHz efficiency knee (1228.8 MHz on mock LUT
-    //     whose steps are 1228.8 -> 1363.2 MHz), d1 stays full 2803.2 MHz, and d2 gets single-Gold 3187.2 MHz turbo!
+    // 1a. During active framing (unclipped d2), d0 caps at 1536.0 MHz efficiency knee,
+    //     d1 stays full 2803.2 MHz, and d2 gets single-Gold 3187.2 MHz turbo!
     native_thermal_now[1] = 86000;
     native_thermal_now[2] = 86000;
     gIncrementSubmitOnSleep = true;
     std::string text = runN({950, 950, 950, 950, 100, 100, 100, 950}, 12);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1228800);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1536000);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
@@ -1542,19 +1542,19 @@ static int eHeadroomPolicyTest() {
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
 
     // 1d. When d2 is HW-clipped (2515.2 MHz < 2956.8 * 0.98) with gold_shed=1 -> d1 trims 1 OPP to 2054.4 MHz
-    //     (mock LUT has 1804.8 -> 2188.8 MHz, so floor guard stops safely at 2188.8 MHz!), and d0 sheds to <= 902.4 MHz -> 768 MHz!
+    //     (mock LUT has 1804.8 -> 2188.8 MHz, so floor guard stops safely at 2188.8 MHz!), and d0 caps at <= 1344 MHz (1228.8 on mock LUT)!
     gWindows[2][0x20 / 4] = 131;
     text = runN({950, 950, 950, 950, 100, 100, 100, 950}, 2);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2188800);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1228800);
     gWindows[2][0x20 / 4] = 154;
 
-    // 2. At p_hot=95 C with 4 hot Gold cores -> d0 caps at <= 1344 MHz framing efficiency knee (1228.8 MHz on mock LUT),
+    // 2. At p_hot=95 C with 4 hot Gold cores -> d0 caps at <= 1536 MHz framing efficiency knee,
     //    d1 caps at 2188.8 MHz (unclipped), d2 holds clean 2956.8 MHz (boost=0).
     native_thermal_now[2] = 95000;
     text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12);
     gIncrementSubmitOnSleep = false;
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1228800);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1536000);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2188800);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
@@ -1627,14 +1627,14 @@ static int eHeadroomPolicyTest() {
         };
         for (size_t i = 0; i < 10; ++i) stepAndWait(i + 1);
         std::string snap = snapshot();
-        CHECK(field(lineFor(snap, "d0 "), "vote_khz") == 1228800);
+        CHECK(field(lineFor(snap, "d0 "), "vote_khz") == 1536000);
         CHECK(field(lineFor(snap, "d1 "), "vote_khz") == 2803200);
         // Tick 11: unclipped low load -> preserves 64 ms downHoldNs!
         stepAndWait(11);
         snap = snapshot();
-        CHECK(field(lineFor(snap, "d0 "), "vote_khz") == 1228800);
+        CHECK(field(lineFor(snap, "d0 "), "vote_khz") == 1536000);
         CHECK(field(lineFor(snap, "d1 "), "vote_khz") == 2803200);
-        // Inject severe d2 HW clip (2515.2 MHz < 92% of 2956.8 MHz) before Tick 12!
+        // Inject severe d2 HW clip (2515.2 MHz < 92% of 2956.8 MHz -> d0Cap=1344 MHz < curKHz=1536 MHz) before Tick 12!
         gWindows[2][0x20 / 4] = 131;
         {
             std::unique_lock<std::mutex> guard(gSleepMutex);
@@ -1820,10 +1820,10 @@ static int goldShedPolicyTest() {
     CHECK(gRecCoreCalls.load() == 1u);
     CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710_1);
     CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0xbf") != std::string::npos);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000); // d0 shed <= 902.4 MHz -> 768 MHz on mock LUT!
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1228800); // d0 clipped floor <= 1344 MHz -> 1228.8 MHz on mock LUT!
 
     // 2a-adaptive: Mode 3 (edge-gold-lmh-shed=3, opt-in adaptive 0xbf <-> 0x9f):
-    //   - at d2=2592 MHz (87.7% >= 87%), stays in Stage-1 (0xbf) while d0 sheds to <= 902.4 MHz;
+    //   - at d2=2592 MHz (87.7% >= 87%), stays in Stage-1 (0xbf) while d0 caps at <= 1344 MHz;
     //   - under >= 800 ms deep clip (2457.6 MHz < 87%), escalates 0xbf -> 0x9f!
     cleanup();
     setupFullLuts();
@@ -1843,7 +1843,7 @@ static int goldShedPolicyTest() {
     CHECK(gRecCoreCalls.load() == 1u);
     CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710_1);
     CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0xbf") != std::string::npos);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1228800);
 
     cleanup();
     setupFullLuts();
@@ -1864,7 +1864,7 @@ static int goldShedPolicyTest() {
     CHECK(gRecCoreCalls.load() == 2u);
     CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710_2);
     CHECK(lineFor(text, "version=").find("gold_shed=2 rec_mask=0x9f") != std::string::npos);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1228800);
 
     // 2b. Mode 2 (edge-gold-lmh-shed=2): parks both A710 cores (cpu5-6 -> 0x9f, gold_shed=2).
     cleanup();
@@ -2071,14 +2071,14 @@ static int desktopFramingNoChokeTest() {
 
     // 3. Sustained CPU-bound 3D game (has_gpu_render=1, low GPU busy 100 pm, sustained Prime role==3):
     //    engages renderFraming after 5 framing ticks (+8 ticks unclipped 64 ms d0 downHoldNs) ->
-    //    parks cpu6 (0xbf), caps d0 <= 1344 MHz & d1 <= 2188.8 MHz!
+    //    parks cpu6 (0xbf), caps d0 <= 1536 MHz & d1 <= 2188.8 MHz!
     setup();
     gHostGpuRenderActive.store(true, std::memory_order_relaxed);
     gHostPrimeRole.store(3u, std::memory_order_relaxed);
     sheng_gpu_busy_pm = 100u;
     text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 16);
     CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0xbf") != std::string::npos);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1228800);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1536000);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2188800);
 
     // 4. Multi-threaded GPU-heavy 3D game (gpu_busy_pm=350, Prime running role==1 game thread):
@@ -2089,7 +2089,7 @@ static int desktopFramingNoChokeTest() {
     sheng_gpu_busy_pm = 350u;
     text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12);
     CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0xbf") != std::string::npos);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1228800);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1536000);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2188800);
 
     // 5. Continuous transition: active 3D game (ticks 0..11) -> return to desktop (has_gpu_render=0 at tick 12):
@@ -2239,10 +2239,10 @@ static int d0HidBoostTest() {
 
 static int gameKneePolicyTest() {
     // SM8550-representative LUTs for d0, d1, d2, and L3 (L * 19.2 MHz).
-    const unsigned d0L[] = {16, 40, 64, 72, 80, 105};                   // 307.2, 768, 1228.8, 1382.4, 1536, 2016 MHz
+    const unsigned d0L[] = {16, 40, 64, 70, 80, 105};                   // 307.2, 768, 1228.8, 1344, 1536, 2016 MHz
     const unsigned d1L[] = {26, 86, 93, 100, 107, 114, 121, 146};       // 499.2, 1651.2, 1785.6, 1920, 2054.4, 2188.8, 2323.2, 2803.2 MHz
     const unsigned d2L[] = {44, 100, 110, 121, 131, 154};               // 844.8, 1920, 2112, 2323.2, 2515.2, 2956.8 MHz
-    const unsigned l3L[] = {20, 60, 70, 80, 105};                       // 384, 1152, 1344, 1536, 2016 MHz
+    const unsigned l3L[] = {20, 60, 76, 80, 86, 89};                    // 384, 1152, 1459.2, 1536, 1651.2, 1708.8 MHz
     auto setup = [&](int gameKneeArg = -1, int32_t tempMc = 75000) {
         cleanup();
         initWindows();
@@ -2256,9 +2256,9 @@ static int gameKneePolicyTest() {
         gWindows[2][0x100 / 4 + 6] = lutRow(166, 1);                    // 3187.2 MHz turbo
         gWindows[2][0x100 / 4 + 7] = lutRow(166);
         gWindows[2][0x20 / 4] = 154;
-        for (unsigned i = 0; i < 5; ++i) gWindows[3][0x100 / 4 + i] = lutRow(l3L[i]);
-        gWindows[3][0x100 / 4 + 5] = lutRow(l3L[4]);
-        gWindows[3][0x20 / 4] = 105;
+        for (unsigned i = 0; i < 6; ++i) gWindows[3][0x100 / 4 + i] = lutRow(l3L[i]);
+        gWindows[3][0x100 / 4 + 6] = lutRow(l3L[5]);
+        gWindows[3][0x20 / 4] = 89;
         std::memset((void *)native_thermal_info, 0, sizeof native_thermal_info);
         std::memset((void *)native_thermal_over, 0, sizeof native_thermal_over);
         std::memset((void *)native_thermal_lmh, 0, sizeof native_thermal_lmh);
@@ -2290,24 +2290,44 @@ static int gameKneePolicyTest() {
         return snapshot();
     };
 
-    // 1. Sustained GPU-bound AAA (gpu_busy_pm=880, cool 75 C, even with continuous gaming HID input & cpufreq-boost=1):
-    //    engages efficiency knee -> d2=2515.2 MHz (no turbo), d1=2054.4 MHz, L3=1344 MHz.
+    // 1. Truly GPU-bound AAA (gpu_busy_pm=880, P-cores NOT saturated: d1/d2=650 < 750/780, cool 75 C,
+    //    even with continuous gaming HID input & cpufreq-boost=1): engages knee -> d2=2515.2, d1=2054.4, L3=1651.2 MHz.
     setup(-1, 75000);
-    std::string text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 10, true);
+    std::string text = runN({500, 500, 500, 650, 650, 650, 650, 650}, 10, true);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2515200);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2054400);
-    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1344000);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1651200);
 
-    // 2. Warm/hot GPU-bound AAA (90 C on d1/d2): steps down smoothly to d2=2112 MHz, d1=1785.6 MHz, L3=1152 MHz.
-    setup(-1, 90000);
-    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 10, false);
-    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2112000);
-    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 1785600);
-    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1152000);
+    // 2. Hot truly GPU-bound AAA (94 C on d1/d2, P-cores NOT saturated: d1/d2=650):
+    //    holds raised floors d2=2323.2 MHz, d1=1920.0 MHz, L3=1536.0 MHz (never crushed to 1843 / 1152 MHz!).
+    setup(-1, 94000);
+    text = runN({500, 500, 500, 650, 650, 650, 650, 650}, 10, false);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2323200);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 1920000);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1536000);
 
-    // 3. Desktop burst & HID_FULL non-regression (!active_gpu_render, low GPU busy):
-    //    d2 reaches full 2956.8 MHz (or 3187.2 MHz turbo when single-Gold), d1=2803.2 MHz, L3=2016 MHz, d0 HID=1536 MHz.
+    // 3. Crowd-scene MT P-core saturation (gpu_busy_pm=700, all 8 cores saturated at 950 pm, even at 94 C):
+    //    bypasses game_knee AND auto-releases gold_shed (0xBF -> 0xFF = all 8 cores!), keeping d2=2956.8 MHz,
+    //    L3=1708.8 MHz, d0 >= 1344 MHz; and holds 0xFF cleanly when 4 Gold cores spread to 710 pm each!
+    setup(-1, 94000);
+    sheng_gpu_busy_pm = 700u;
+    gWindows[2][0x20 / 4] = 135; // clipped d2 to prove d0 stays >= 1344 MHz even under d2 clip!
+    gBusySchedule.clear();
+    for (int i = 0; i < 12; ++i) gBusySchedule.push_back({950, 950, 950, 950, 950, 950, 950, 950});
+    for (int i = 0; i < 15; ++i) gBusySchedule.push_back({950, 950, 950, 710, 710, 710, 710, 950});
+    gSleepCalls = 0;
+    gSleepGated = false;
+    try { governorThread(nullptr, 0); } catch (const StopSampler &) {}
+    text = snapshot();
+    CHECK(lineFor(text, "version=").find("gold_shed=0 rec_mask=0xff") != std::string::npos);
+    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_ALL);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") >= 1344000);
+
+    // 4. Desktop burst & HID_FULL non-regression (!active_gpu_render, low GPU busy):
+    //    d2 reaches 3187.2 MHz turbo (single-Gold), d1=2803.2 MHz, L3=1708.8 MHz, d0 HID=1536 MHz.
     setup(-1, 70000);
     gHostGpuRenderActive.store(false, std::memory_order_relaxed);
     gHostPrimeRole.store(2u, std::memory_order_relaxed);
@@ -2318,23 +2338,24 @@ static int gameKneePolicyTest() {
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
     CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1536000);
-    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 2016000);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
 
-    // 4. CPU-bound 3D game non-regression (has_gpu_render=true, gpu_busy_pm=350 < 650):
-    //    game knee stays OFF -> d2 holds full 2956.8 MHz and L3 stays uncapped at 2016 MHz.
+    // 5. 1T CPU-bound 3D game non-regression (MC120: has_gpu_render=true, gpu_busy_pm=350 < 500):
+    //    game knee stays OFF AND gold_shed STILL parks cpu6 (0xBF), d2=2956.8 MHz, L3=1708.8 MHz.
     setup(-1, 75000);
     sheng_gpu_busy_pm = 350u;
     text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12, false);
+    CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0xbf") != std::string::npos);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
-    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 2016000);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
 
-    // 5. Boot-arg rollback cpufreq-game-knee=0 even at gpu_busy_pm=900:
-    //    game knee stays OFF -> d2 holds 2956.8 MHz and L3 stays 2016 MHz.
+    // 6. Boot-arg rollback cpufreq-game-knee=0 even under truly GPU-bound (gpu_busy_pm=900, d1/d2=650):
+    //    game knee stays OFF -> d2 holds full 2956.8 MHz (with HID boost) and L3 stays 1708.8 MHz.
     setup(0, 75000);
     sheng_gpu_busy_pm = 900u;
-    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12, false);
+    text = runN({500, 500, 500, 650, 650, 650, 650, 650}, 12, true);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
-    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 2016000);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
 
     gHostGpuRenderActive.store(true, std::memory_order_relaxed);
     gHostPrimeRole.store(3u, std::memory_order_relaxed);

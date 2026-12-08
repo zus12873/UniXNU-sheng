@@ -178,14 +178,11 @@ static inline int sheng_render_workload_update(
 
 /* Sustained GPU-bound gaming detector for CPU/L3 efficiency-knee thermal-budget sharing.
  *
- * Distinct from CPU-bound 3D workloads (e.g. Minecraft at 100..450 pm GPU busy where Prime X3
- * 2.96 GHz is the FPS limiter) and desktop/UI bursts (!has_gpu_render): engages only when a
- * sustained non-WindowServer GPU renderer is active (render_framing != 0) AND GPU utilization
- * stays high (gpu_busy_pm >= 650 to enter, >= 550 to hold across ~40 ms leaky-bucket window).
- * During GPU-bound AAA rendering (e.g. Cyberpunk 2077 at 75..95% GPU busy), capping Prime X3 (d2),
- * Gold (d1), and L3 to their SM8550 V/F efficiency knees keeps X3 from hitting 95.9 C and
- * triggering harsh HW LMh cliffs (1.36 GHz on X3, 940 MHz on Gold) while sharing SoC thermal
- * headroom with Adreno 740 @ 680 MHz. */
+ * Engages ONLY when a sustained non-WindowServer GPU renderer is truly GPU-bound (render_framing != 0,
+ * gpu_busy_pm >= 800 to enter, >= 720 to hold across ~40 ms leaky-bucket window) AND P-cores are NOT
+ * saturated (entry requires d1 < 750 && d2 < 780; active knee releases immediately if d1 >= 880 || d2 >= 900).
+ * Keeps CPU-bound 3D workloads (e.g. Minecraft at 100..450 pm GPU busy), CPU-saturated AAA crowd scenes
+ * (d1 >= 880 || d2 >= 900), and desktop/UI bursts (!has_gpu_render) uncapped. */
 struct sheng_game_knee_state {
     uint8_t duty;
     uint8_t active;
@@ -195,7 +192,9 @@ static inline int sheng_game_knee_update(
     struct sheng_game_knee_state *st,
     int enabled,
     int render_framing,
-    uint32_t gpu_busy_pm)
+    uint32_t gpu_busy_pm,
+    uint32_t d1_busy_pm,
+    uint32_t d2_busy_pm)
 {
     if (!st || !enabled) {
         if (st) {
@@ -209,8 +208,16 @@ static inline int sheng_game_knee_update(
         if (st->duty <= 3u) st->active = 0u;
         return st->active ? 1 : 0;
     }
-    const uint32_t thr = st->active ? 550u : 650u;
-    if (gpu_busy_pm >= thr) {
+    /* Release/bypass immediately whenever P-cores saturate so CPU-bound AAA scenes never starve. */
+    if (d1_busy_pm >= 880u || d2_busy_pm >= 900u) {
+        st->duty = 0u;
+        st->active = 0u;
+        return 0;
+    }
+    const int want_on = st->active
+        ? (gpu_busy_pm >= 720u)
+        : (gpu_busy_pm >= 800u && d1_busy_pm < 750u && d2_busy_pm < 780u);
+    if (want_on) {
         st->duty = (uint8_t)(st->duty + 2u > 16u ? 16u : st->duty + 2u);
     } else if (st->duty > 0u) {
         --st->duty;
@@ -223,10 +230,10 @@ static inline int sheng_game_knee_update(
     return st->active ? 1 : 0;
 }
 
-/* SM8550 V/F efficiency-knee ceiling for sustained GPU-bound rendering (d1 Gold, d2 Prime X3).
- * Below 86 C: d2 <= 2515.2 MHz (~2.4-2.5 GHz knee), d1 <= 2054.4 MHz (~2.0-2.1 GHz knee).
- * Above 86/90/94 C (using max(domain_mc, p_hot_mc - 4 C)): smooth step-down keeps X3/Gold out of HW LMh.
- * Desktop bursts, pure CPU benchmarks, and CPU-bound 3D games (game_knee_active == 0) stay uncapped. */
+/* SM8550 V/F efficiency-knee ceiling for truly GPU-bound (non-CPU-saturated) rendering.
+ * Raised floors prevent crowd/scene stalls: d2 >= 2323.2 MHz (2515.2 < 88 C, 2323.2 >= 88 C),
+ * d1 >= 1920.0 MHz (2054.4 < 88 C, 1920.0 >= 88 C). Extreme silicon protection remains governed
+ * independently by sheng_thermal_domain_cap_khz (>= 98/100 C and TRAPPING/SLEEPING). */
 static inline uint32_t sheng_game_knee_cap_khz(
     unsigned domain,
     uint32_t non_turbo_max_khz,
@@ -244,35 +251,27 @@ static inline uint32_t sheng_game_knee_cap_khz(
     if (domain == 2u) {
         if (non_turbo_max_khz < 2500000u) return non_turbo_max_khz;
         uint32_t cap = 2515200u;
-        if (eff_mc != THERMAL_NONE) {
-            if (eff_mc >= 94000) cap = 1920000u;
-            else if (eff_mc >= 90000) cap = 2112000u;
-            else if (eff_mc >= 86000) cap = 2323200u;
-        }
+        if (eff_mc != THERMAL_NONE && eff_mc >= 88000) cap = 2323200u;
         return cap < non_turbo_max_khz ? cap : non_turbo_max_khz;
     }
     if (domain == 1u) {
         if (non_turbo_max_khz < 2000000u) return non_turbo_max_khz;
         uint32_t cap = 2054400u;
-        if (eff_mc != THERMAL_NONE) {
-            if (eff_mc >= 94000) cap = 1651200u;
-            else if (eff_mc >= 90000) cap = 1785600u;
-            else if (eff_mc >= 86000) cap = 1920000u;
-        }
+        if (eff_mc != THERMAL_NONE && eff_mc >= 88000) cap = 1920000u;
         return cap < non_turbo_max_khz ? cap : non_turbo_max_khz;
     }
     return non_turbo_max_khz;
 }
 
-/* L3 efficiency-knee cap during sustained GPU-bound rendering (cf. caihong PadCpuFreq.cpp:680-689).
- * Returns 0 when uncapped; otherwise 1344 MHz (< 82 C) or 1152 MHz (>= 82 C). */
+/* L3 efficiency-knee cap during truly GPU-bound rendering.
+ * Returns 0 when uncapped; otherwise 1651.2 MHz (< 86 C) or 1536.0 MHz (>= 86 C) floor. */
 static inline uint32_t sheng_game_knee_l3_cap_khz(
     int32_t p_hot_mc,
     int enabled,
     int game_knee_active)
 {
     if (!enabled || !game_knee_active) return 0u;
-    return (p_hot_mc != THERMAL_NONE && p_hot_mc >= 82000) ? 1152000u : 1344000u;
+    return (p_hot_mc != THERMAL_NONE && p_hot_mc >= 86000) ? 1536000u : 1651200u;
 }
 
 /* R6: LMh/load-reactive Gold (d1) anti-overvoltage cap protecting Prime X3 (d2) on shared VDD_APC1.
@@ -280,10 +279,10 @@ static inline uint32_t sheng_game_knee_l3_cap_khz(
  * blow VDD_APC1's HW LMh power/current budget and clip BOTH d1 (down to 1920-2188 MHz) and d2 (down
  * to 2227-2592 MHz). Capping d1 to a healthy 2188.8-2457.6 MHz ceiling (strict floor >= 2188.8 MHz)
  * avoids the 2.80 GHz over-voltage cliff without ever starving Server/C2/WindowServer. */
-/* R11: Efficiency-knee cap for A510 (d0) during active framing/gold_shed so 3xA510 never hits the
- * 1785-2016 MHz V^2*f cliff that steals 365-614 MHz from Prime X3 (d2) via SM8550 package power LMh.
- * Normal framing caps d0 <= 1344 MHz; active d2 clipping sheds d0 immediately to 1017.6 MHz (or 902.4 MHz
- * on severe d2 clip < 92%), always preserving the spinlock-safe gEFloorKHz (>= 768 MHz). */
+/* R11/cd88bh: Efficiency-knee cap for A510 (d0) during active framing/gold_shed so 3xA510 avoids
+ * the 1785-2016 MHz V^2*f cliff without starving spilled MT game threads (idle_beside_excess E).
+ * Unclipped framing caps d0 <= 1536.0 MHz; active d2 clipping trims d0 to >= 1344.0 MHz (exact
+ * SM8550 A510 LUT step, never crushed down to 902-1017 MHz), preserving gEFloorKHz (>= 768 MHz). */
 static inline uint32_t sheng_d0_framing_cap_khz(
     uint32_t non_turbo_max_khz,
     uint32_t e_floor_khz,
@@ -297,9 +296,7 @@ static inline uint32_t sheng_d0_framing_cap_khz(
 {
     if (!enabled || (!framing && !gold_shed_level) || d2_busy_pm < 500u || non_turbo_max_khz < 1500000u)
         return non_turbo_max_khz;
-    uint32_t cap = 1344000u;
-    if (d2_severe_clip) cap = 902400u;
-    else if (d2_clipped || p_lmh_active) cap = 1017600u;
+    uint32_t cap = (d2_severe_clip || d2_clipped || p_lmh_active) ? 1344000u : 1536000u;
     if (e_floor_khz && cap < e_floor_khz) cap = e_floor_khz;
     if (cap > non_turbo_max_khz) cap = non_turbo_max_khz;
     return cap;
@@ -362,9 +359,11 @@ struct sheng_gold_shed_state {
     uint64_t hold_ns;
     uint64_t stage2_clip_ns;
     uint64_t stage2_hold_ns;
+    uint64_t mt_sat_ns;
+    uint64_t mt_hold_ns;
 };
 
-static inline uint32_t sheng_gold_shed_update(
+static inline uint32_t sheng_gold_shed_update_ex(
     struct sheng_gold_shed_state *st,
     unsigned shed_mode,
     int ready,
@@ -374,7 +373,9 @@ static inline uint32_t sheng_gold_shed_update(
     int d2_stage2_clip,
     unsigned d1_hot_cores,
     uint32_t pressure_level,
-    uint64_t dt_ns)
+    uint64_t dt_ns,
+    uint32_t gpu_busy_pm,
+    uint32_t d1_sum_busy_pm)
 {
     if (!st) return SHENG_CPU_MASK_ALL;
     if (shed_mode == 0u || !ready || pressure_level >= 3u) {
@@ -383,7 +384,43 @@ static inline uint32_t sheng_gold_shed_update(
         st->hold_ns = 0ull;
         st->stage2_clip_ns = 0ull;
         st->stage2_hold_ns = 0ull;
+        st->mt_sat_ns = 0ull;
+        st->mt_hold_ns = 0ull;
         return SHENG_CPU_MASK_ALL;
+    }
+    /* Auto-release cpu6 parking (restore 0xFF = all 4 Gold + 1 Prime + 3 E) when multi-threaded
+     * AAA rendering saturates Gold cores (gpu_busy_pm >= 500 AND >= 3 hot Gold cores or >= 2.4 full
+     * Gold cores demanded for >= 40 ms). Once released, hold 0xFF for 1.5 s while gpu_busy_pm >= 450
+     * and >= 2.0 full Gold cores remain demanded so spreading work across 4 Gold cores never ping-pongs.
+     * 1T CPU-bound 3D games (gpu_busy_pm < 500, e.g. Minecraft) keep 0xBF shedding intact; manual
+     * forced Mode 2 still honors the user's explicit override. */
+    if (shed_mode != 2u) {
+        if (st->mt_hold_ns > 0ull) {
+            if (framing && gpu_busy_pm >= 450u && (d1_hot_cores >= 3u || d1_sum_busy_pm >= 2000u)) {
+                st->mt_hold_ns = 1500000000ull;
+            } else {
+                st->mt_hold_ns = st->mt_hold_ns > dt_ns ? st->mt_hold_ns - dt_ns : 0ull;
+            }
+        } else {
+            if (framing && gpu_busy_pm >= 500u && (d1_hot_cores >= 3u || d1_sum_busy_pm >= 2400u)) {
+                if (dt_ns >= 40000000ull - st->mt_sat_ns) {
+                    st->mt_sat_ns = 0ull;
+                    st->mt_hold_ns = 1500000000ull;
+                } else {
+                    st->mt_sat_ns += dt_ns;
+                }
+            } else {
+                st->mt_sat_ns = st->mt_sat_ns > dt_ns ? st->mt_sat_ns - dt_ns : 0ull;
+            }
+        }
+        if (st->mt_hold_ns > 0ull) {
+            st->active = 0u;
+            st->stage2_clip_armed = 0u;
+            st->hold_ns = 0ull;
+            st->stage2_clip_ns = 0ull;
+            st->stage2_hold_ns = 0ull;
+            return SHENG_CPU_MASK_ALL;
+        }
     }
     const uint8_t init_level = (shed_mode == 2u) ? 2u : 1u;
     if (!st->active) {
@@ -472,6 +509,23 @@ static inline uint32_t sheng_gold_shed_update(
     st->hold_ns = 0ull;
     st->stage2_hold_ns = 0ull;
     return SHENG_CPU_MASK_ALL;
+}
+
+static inline uint32_t sheng_gold_shed_update(
+    struct sheng_gold_shed_state *st,
+    unsigned shed_mode,
+    int ready,
+    int framing,
+    uint32_t d2_busy_pm,
+    int d2_clipped,
+    int d2_stage2_clip,
+    unsigned d1_hot_cores,
+    uint32_t pressure_level,
+    uint64_t dt_ns)
+{
+    return sheng_gold_shed_update_ex(st, shed_mode, ready, framing, d2_busy_pm,
+                                     d2_clipped, d2_stage2_clip, d1_hot_cores,
+                                     pressure_level, dt_ns, 0u, 0u);
 }
 
 /* GPU DCVS thermal ceiling state with 2 C hysteresis (SM8550 Adreno 740 OPP 1..8: 220..680 MHz). */

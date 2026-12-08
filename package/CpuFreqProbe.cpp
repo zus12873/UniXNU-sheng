@@ -1078,22 +1078,27 @@ void governorThread(void *, wait_result_t) {
         }
         const int gameKneeAllow = (!gThermalLegacy && gGameKneeEnabled && !panelOff && powerMode != SHENG_PM_LOW_POWER) ? 1 : 0;
         const bool gameKneeActive = sheng_game_knee_update(
-            &gameKneeSt, gameKneeAllow, (hasRenderTelemetry && renderFraming) ? 1 : 0, gpuBusyPm) != 0;
+            &gameKneeSt, gameKneeAllow, (hasRenderTelemetry && renderFraming) ? 1 : 0,
+            gpuBusyPm, (uint32_t)busy[1], (uint32_t)busy[2]) != 0;
         if (renderFraming && busy[2] >= 500u) d1ActiveHoldNs = 250000000ull;
         else d1ActiveHoldNs = d1ActiveHoldNs > ns ? d1ActiveHoldNs - ns : 0;
         const uint32_t d1EffD2Busy = (renderFraming && d1ActiveHoldNs > 0 && busy[2] < 500u) ? 500u : (uint32_t)busy[2];
         unsigned d1HotCores = 0;
-        for (unsigned c = 3; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;
+        uint32_t d1SumBusy = 0;
+        for (unsigned c = 3; c <= 6; ++c) {
+            d1SumBusy += (uint32_t)cpuBusy[c];
+            if (cpuBusy[c] >= 750u) ++d1HotCores;
+        }
         const bool armInitDone = (&armcpu_cpu_init_completed != nullptr &&
             __atomic_load_n(&armcpu_cpu_init_completed, __ATOMIC_ACQUIRE) != 0);
         const bool schedReady = ready[0] && ready[1] && ready[2] && kCpus == 8 &&
             &sched_perfcontrol_update_recommended_cores && armInitDone;
         const unsigned effGoldShedMode = (gThermalLegacy || panelOff || powerMode == SHENG_PM_LOW_POWER) ? 0u : gGoldShedMode;
-        const uint32_t wantRecMask = sheng_gold_shed_update(
+        const uint32_t wantRecMask = sheng_gold_shed_update_ex(
             &goldShedSt, effGoldShedMode, schedReady ? 1 : 0,
             renderFraming ? 1 : 0, (uint32_t)busy[2],
             d2Clipped ? 1 : 0, d2Stage2Clip ? 1 : 0, d1HotCores,
-            effPressure, ns);
+            effPressure, ns, gpuBusyPm, d1SumBusy);
         const uint8_t effPolicyThermPct = gThermalLegacy ? policy.thermal_pct : 100u;
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
