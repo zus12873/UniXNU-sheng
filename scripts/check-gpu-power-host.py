@@ -26,6 +26,8 @@ required = [
     'sheng_power_read_mode()',
     'native_legacy_panel_off',
     'sheng_thermal_pressure_level',
+    'volatile uint32_t sheng_gpu_busy_pm;',
+    '__atomic_store_n(&sheng_gpu_busy_pm, 0u, __ATOMIC_RELAXED);',
 ]
 for needle in required:
     if needle not in probe:

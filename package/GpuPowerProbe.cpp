@@ -1923,6 +1923,8 @@ volatile uint32_t native_gpu_dcvs_windows[8];
 // Display-wait early governor wakeup & thermal protection telemetry:
 // [0] display wait hints, [1] early wakes, [2] display-bound boosts, [3] warm thermal-cap windows, [4] cooling windows.
 volatile uint32_t native_gpu_dcvs_extra[5];
+// Live 3-window (~48 ms) GPU busy share in per mille (0..1000) for CpuFreqProbe workload classification.
+volatile uint32_t sheng_gpu_busy_pm;
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
@@ -2001,6 +2003,7 @@ bool gpuVote(unsigned level) {
     return ok;
 }
 extern "C" void sheng_gpu_sleep_quiesce(void) {
+    __atomic_store_n(&sheng_gpu_busy_pm, 0u, __ATOMIC_RELAXED);
     if (!__atomic_load_n(&gGpuHfiReady, __ATOMIC_ACQUIRE)) return;
     if (native_gpu_perf_vote[0] != 1u) {
         if (gpuVote(1u)) {
@@ -2146,6 +2149,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         spanActive = (spanActive << 1 | (active ? 1u : 0u)) & ((1u << span) - 1);
         uint64_t sumBusy = 0, sumNs = 0, sumWork = 0;
         for (unsigned i = 0; i < span; ++i) {sumBusy += spanBusy[i]; sumNs += spanNs[i]; sumWork += spanWork[i];}
+        __atomic_store_n(&sheng_gpu_busy_pm, sumNs ? (uint32_t)(sumBusy * 1000ull / sumNs) : 0u, __ATOMIC_RELAXED);
         // The MHz that would have kept the span 50 % busy, and the highest such value of the last `keep` windows.
         const uint64_t need = sumWork * 2 / sumNs;
         kept[keptAt] = need;

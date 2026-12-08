@@ -123,6 +123,59 @@ static inline uint32_t sheng_thermal_domain_cap_khz(
     return (uint32_t)cap;
 }
 
+/* Sustained 3D / GPU-render workload detector for MC120 power redistribution
+ * (d0 efficiency-knee cap, d1 LMh cap, and Gold A710 WFI core-parking).
+ *
+ * Plain `framing` fires on any two GPU submits within 64 ms, including ordinary
+ * WindowServer desktop compositing and brief desktop UI/video submits (ControlCenter,
+ * Music, Safari, Chrome) where GPU busy stays low (0-16%) and Prime X3 is not
+ * dominated by a GPU render thread. Parking cpu6 (0xBFu) or capping A510 to
+ * 1344/1017/902 MHz during all-core desktop app restore slows aggregate throughput.
+ *
+ * A sustained render workload requires an active non-WindowServer GPU render lease
+ * (`has_gpu_render`) plus either:
+ *   - sustained GPU load (`gpu_busy_pm >= 250` to enter, `>= 200` to hold; already
+ *     smoothed across the 3-window ~48 ms GPU DCVS span), OR
+ *   - sustained Prime X3 occupancy by a `role >= 3` render thread (leaky bucket:
+ *     +2 on hit, -1 on miss, enter at >= 10 [~40 ms at 8 ms poll], exit <= 3, max 16;
+ *     rejects < 33% duty-cycle UI submits while locking onto CPU-bound 3D renderers). */
+struct sheng_render_workload_state {
+    uint8_t duty;
+    uint8_t active;
+};
+
+static inline int sheng_render_workload_update(
+    struct sheng_render_workload_state *st,
+    int framing,
+    int has_gpu_render,
+    int prime_is_render,
+    uint32_t gpu_busy_pm)
+{
+    if (!st) return framing ? 1 : 0;
+    if (!framing || !has_gpu_render) {
+        st->duty = st->duty > 2u ? (uint8_t)(st->duty - 2u) : 0u;
+        if (st->duty <= 3u) st->active = 0u;
+        return st->active ? 1 : 0;
+    }
+    const uint32_t gpu_thr = st->active ? 200u : 250u;
+    if (gpu_busy_pm >= gpu_thr) {
+        st->duty = 16u;
+        st->active = 1u;
+        return 1;
+    }
+    if (prime_is_render) {
+        st->duty = (uint8_t)(st->duty + 2u > 16u ? 16u : st->duty + 2u);
+    } else if (st->duty > 0u) {
+        --st->duty;
+    }
+    if (!st->active && st->duty >= 10u) {
+        st->active = 1u;
+    } else if (st->active && st->duty <= 3u) {
+        st->active = 0u;
+    }
+    return st->active ? 1 : 0;
+}
+
 /* R6: LMh/load-reactive Gold (d1) anti-overvoltage cap protecting Prime X3 (d2) on shared VDD_APC1.
  * During active framing when Prime X3 (d2) is loaded (>= 750 pm), 4 busy Gold cores voting 2.80 GHz
  * blow VDD_APC1's HW LMh power/current budget and clip BOTH d1 (down to 1920-2188 MHz) and d2 (down

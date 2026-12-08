@@ -84,6 +84,10 @@ extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
+extern volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
+extern int sheng_edge_prime_cpu __attribute__((weak_import));
+bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
+uint32_t sheng_sched_cpu_running_role(int cpuid) __attribute__((weak_import));
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
 extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));
 void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) __attribute__((weak_import));
@@ -910,6 +914,7 @@ void governorThread(void *, wait_result_t) {
     bool haveLastValidTsnap = false;
     uint64_t d1ClipHoldNs = 0, d1ActiveHoldNs = 0;
     sheng_gold_shed_state goldShedSt = {};
+    sheng_render_workload_state renderWorkloadSt = {};
     uint32_t curRecMask = SHENG_CPU_MASK_ALL;
     for (;;) {
         if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
@@ -917,6 +922,7 @@ void governorThread(void *, wait_result_t) {
                 quiesceForSleep();
                 curRecMask = __atomic_load_n(&gAppliedRecMask, __ATOMIC_ACQUIRE);
                 goldShedSt = {};
+                renderWorkloadSt = {};
                 wasSleeping = true;
             } else if (gMemBcm.ready && gMemBcm.inFlight) {
                 lockMemBcm();
@@ -941,6 +947,7 @@ void governorThread(void *, wait_result_t) {
             d1ClipHoldNs = 0;
             d1ActiveHoldNs = 0;
             goldShedSt = {};
+            renderWorkloadSt = {};
             curRecMask = __atomic_load_n(&gAppliedRecMask, __ATOMIC_ACQUIRE);
             haveSubmit = false;
             submits = gpuSubmitCount();
@@ -1051,9 +1058,22 @@ void governorThread(void *, wait_result_t) {
         if (d2ClippedNow) d1ClipHoldNs = 200000000ull;
         else d1ClipHoldNs = d1ClipHoldNs > ns ? d1ClipHoldNs - ns : 0;
         const bool d2Clipped = d2ClippedNow || d1ClipHoldNs > 0;
-        if (framing && busy[2] >= 500u) d1ActiveHoldNs = 250000000ull;
+        const bool hasRenderTelemetry = (&sheng_sched_has_active_gpu_render != nullptr);
+        bool renderFraming = framing;
+        if (hasRenderTelemetry) {
+            const bool hasGpuRender = sheng_sched_has_active_gpu_render();
+            const int primeCpu = (&sheng_edge_prime_cpu != nullptr) ? sheng_edge_prime_cpu : 7;
+            const bool primeIsRender = (&sheng_sched_cpu_running_role != nullptr) &&
+                primeCpu >= 0 && sheng_sched_cpu_running_role(primeCpu) >= 3u;
+            const uint32_t gpuBusyPm = (&sheng_gpu_busy_pm != nullptr)
+                ? __atomic_load_n(&sheng_gpu_busy_pm, __ATOMIC_RELAXED) : 0u;
+            renderFraming = sheng_render_workload_update(
+                &renderWorkloadSt, framing ? 1 : 0, hasGpuRender ? 1 : 0,
+                primeIsRender ? 1 : 0, gpuBusyPm) != 0;
+        }
+        if (renderFraming && busy[2] >= 500u) d1ActiveHoldNs = 250000000ull;
         else d1ActiveHoldNs = d1ActiveHoldNs > ns ? d1ActiveHoldNs - ns : 0;
-        const uint32_t d1EffD2Busy = (framing && d1ActiveHoldNs > 0 && busy[2] < 500u) ? 500u : (uint32_t)busy[2];
+        const uint32_t d1EffD2Busy = (renderFraming && d1ActiveHoldNs > 0 && busy[2] < 500u) ? 500u : (uint32_t)busy[2];
         unsigned d1HotCores = 0;
         for (unsigned c = 3; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;
         const bool armInitDone = (&armcpu_cpu_init_completed != nullptr &&
@@ -1063,7 +1083,7 @@ void governorThread(void *, wait_result_t) {
         const unsigned effGoldShedMode = (gThermalLegacy || panelOff || powerMode == SHENG_PM_LOW_POWER) ? 0u : gGoldShedMode;
         const uint32_t wantRecMask = sheng_gold_shed_update(
             &goldShedSt, effGoldShedMode, schedReady ? 1 : 0,
-            framing ? 1 : 0, (uint32_t)busy[2],
+            renderFraming ? 1 : 0, (uint32_t)busy[2],
             d2Clipped ? 1 : 0, d2Stage2Clip ? 1 : 0, d1HotCores,
             effPressure, ns);
         const uint8_t effPolicyThermPct = gThermalLegacy ? policy.thermal_pct : 100u;
@@ -1171,7 +1191,7 @@ void governorThread(void *, wait_result_t) {
             }
             if (d == 0 && !gThermalLegacy && gEShedEnabled) {
                 const uint32_t d0Cap = sheng_d0_framing_cap_khz(
-                    l.khz[nonTurboMax], gEFloorKHz, 1, framing ? 1 : 0,
+                    l.khz[nonTurboMax], gEFloorKHz, 1, renderFraming ? 1 : 0,
                     d1EffD2Busy, d2Clipped ? 1 : 0, d2SevereClip ? 1 : 0, pLmhActive ? 1 : 0, goldShedSt.active);
                 if (d0Cap < l.khz[nonTurboMax]) {
                     const uint32_t prevWant = want;
@@ -1184,7 +1204,7 @@ void governorThread(void *, wait_result_t) {
             }
             if (d == 1 && !gThermalLegacy && gD1LmhCapKHz) {
                 const uint32_t d1Cap = sheng_d1_lmh_cap_khz(
-                    l.khz[nonTurboMax], gD1LmhCapKHz, 1, framing ? 1 : 0,
+                    l.khz[nonTurboMax], gD1LmhCapKHz, 1, renderFraming ? 1 : 0,
                     d1EffD2Busy, d2Clipped ? 1 : 0, d1HotCores, pHotMc, goldShedSt.active);
                 if (d1Cap < l.khz[nonTurboMax]) {
                     const uint32_t d1Floor = (goldShedSt.active >= 1u && d2Clipped) ? 2054400u : 2188800u;

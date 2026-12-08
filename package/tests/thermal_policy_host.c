@@ -138,6 +138,55 @@ static void test_snapshot_freshness(void)
     assert(sheng_thermal_snapshot_fresh(1, 0ull, 5000000000ull, 2000000000ull) == 0);
 }
 
+static void test_render_workload_policy(void)
+{
+    struct sheng_render_workload_state st = {0, 0};
+
+    /* Pure WindowServer desktop framing (has_gpu_render=0): NEVER triggers even with high GPU busy. */
+    for (int i = 0; i < 20; ++i) {
+        assert(sheng_render_workload_update(&st, 1, 0, 1, 500u) == 0);
+    }
+    assert(st.active == 0u && st.duty == 0u);
+
+    /* Desktop non-WS GPU client (ControlCenter/Music/Chrome): occasional 1-of-6 Prime hits (~16% duty)
+     * and low GPU busy (120 pm) MUST NOT engage sustained render mode! */
+    for (int i = 0; i < 60; ++i) {
+        const int hit = (i % 6 == 0) ? 1 : 0;
+        assert(sheng_render_workload_update(&st, 1, 1, hit, 120u) == 0);
+    }
+    assert(st.active == 0u);
+
+    /* Sustained CPU-bound 3D renderer (low GPU busy 100 pm, Prime role==3): engages after 5 ticks (40 ms). */
+    st.duty = 0u;
+    st.active = 0u;
+    for (int i = 0; i < 4; ++i) {
+        assert(sheng_render_workload_update(&st, 1, 1, 1, 100u) == 0);
+    }
+    assert(sheng_render_workload_update(&st, 1, 1, 1, 100u) == 1);
+    assert(st.active == 1u && st.duty == 10u);
+    /* Saturates at 16 and survives a brief 4-tick fence wait without dropping out. */
+    for (int i = 0; i < 4; ++i) assert(sheng_render_workload_update(&st, 1, 1, 1, 100u) == 1);
+    assert(st.duty == 16u);
+    for (int i = 0; i < 4; ++i) assert(sheng_render_workload_update(&st, 1, 1, 0, 50u) == 1);
+    assert(st.active == 1u && st.duty == 12u);
+
+    /* Leaving game (has_gpu_render=0) decays smoothly (-2/tick) to exit at duty <= 3. */
+    for (int i = 0; i < 4; ++i) assert(sheng_render_workload_update(&st, 1, 0, 0, 0u) == 1);
+    assert(st.duty == 4u);
+    assert(sheng_render_workload_update(&st, 1, 0, 0, 0u) == 0);
+    assert(st.active == 0u && st.duty == 2u);
+
+    /* GPU-heavy multi-threaded 3D game (gpu_busy_pm >= 250, prime_is_render=0): engages immediately on tick 1
+     * and holds hysteresis down to gpu_busy_pm >= 200. */
+    st.duty = 0u;
+    st.active = 0u;
+    assert(sheng_render_workload_update(&st, 1, 1, 0, 249u) == 0);
+    assert(sheng_render_workload_update(&st, 1, 1, 0, 250u) == 1);
+    assert(st.active == 1u && st.duty == 16u);
+    assert(sheng_render_workload_update(&st, 1, 1, 0, 200u) == 1);
+    assert(st.active == 1u && st.duty == 16u);
+}
+
 static void test_d0_framing_cap(void)
 {
     const uint32_t d0_max = 2016000u, e_floor = 768000u;
@@ -284,6 +333,7 @@ static void test_gold_shed_policy(void)
 int main(void)
 {
     test_cpu_thermal_caps();
+    test_render_workload_policy();
     test_d0_framing_cap();
     test_d1_lmh_cap();
     test_gold_shed_policy();
