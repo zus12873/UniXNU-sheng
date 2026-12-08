@@ -109,6 +109,16 @@ static_assert(sizeof(assoc_event27) == 548 && __builtin_offsetof(assoc_event27, 
               __builtin_offsetof(assoc_event27, has_result) == 0x218 &&
               __builtin_offsetof(assoc_event27, join_addr) == 0x21c, "26C5035r association event");
 
+// 26C5035r APPLE80211_M_BSSID_CHANGED (28 bytes): CoreWiFi CWFXPCRequestProxy validates length == 28 and reads
+// reason at offset 0x18 (2 = BSSID_CHANGE_REASON_LINK_DOWN, 3 = BSSID_CHANGE_REASON_LINK_UP_JOIN).
+enum { kBssidChangeLinkDown = 2, kBssidChangeLinkUpJoin = 3 };
+struct bssid_changed_event {
+  uint32_t reserved[6];
+  uint32_t reason;
+};
+static_assert(sizeof(bssid_changed_event) == 28 && __builtin_offsetof(bssid_changed_event, reason) == 0x18,
+              "26C5035r bssid changed event");
+
 using channel = sheng_wifi_channel;
 struct channels_list { uint32_t version, count; channel list[401]; uint32_t unused; };           // 4824 bytes
 using scan_result = sheng_wifi_scan_result;                                                       // 0x8e8 bytes (WifiScanResult.h)
@@ -165,7 +175,7 @@ bool gAssocModern;
 bool gJoinPending;
 uint32_t gConnectionId, gLastCleanedConnectionId;
 uint32_t gVirtualIfState[5];
-volatile uint32_t gPowerSaveMode;   // Apple80211 kPowerSave setting (0 off, 1 fast PS, 2 max PS)
+volatile uint32_t gPowerSaveMode;   // Apple80211 kPowerSave setting (0 disabled, 1 802.11 PS, 2 vendor/max PS, ..., 7 max throughput)
 uint64_t gLastPsScanMs;
 unsigned gScanCursor, gScanning;
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
@@ -210,9 +220,12 @@ void post_link(bool up) {
 
 void post_link_down(bool involuntary, int reason) {
   post_link(false);
+  memset(&gAir, 0, sizeof gAir);
+  gLastPsScanMs = 0;
   link_event ev{}; ev.down = 1; ev.involuntary = involuntary; ev.reason = static_cast<uint32_t>(reason);
   post_event(kEvLinkChanged, &ev, sizeof ev);
-  post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, nullptr, 0);
+  bssid_changed_event bev{}; bev.reason = kBssidChangeLinkDown;
+  post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, &bev, sizeof bev);
 }
 void post_association_result() {
   if (gAssocModern) {
@@ -283,7 +296,8 @@ void on_connect_done(int result) {
   post_link(result == NW_RES_OK);
   if (pending) post_association_result();
   if (result == NW_RES_OK) {
-    post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, nullptr, 0);
+    bssid_changed_event bev{}; bev.reason = kBssidChangeLinkUpJoin;
+    post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, &bev, sizeof bev);
     nw_wifi_status st; nw_wifi_status_get(&st);
     link_event ev; memset(&ev, 0, sizeof ev); ev.rssi = st.signal_dbm; ev.noise = static_cast<uint16_t>(-95); ev.snr = st.signal_dbm > -95 ? st.signal_dbm + 95 : 0;
     post_event(kEvLinkChanged, &ev, sizeof ev);
@@ -741,7 +755,9 @@ int apple80211(bool set, apple80211req &rq) {
       const uint64_t now = continuous_ms();
       if (st.state != NW_STA_UP) gLinkUpMs = 0; else if (!gLinkUpMs) gLinkUpMs = now;
       const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
-      const bool psThrottle = link == ShengWifiLinkUp && nw_wifi_bss_count() > 0 && effective_power_save() != 0u &&
+      const uint32_t psMode = effective_power_save();
+      const bool psThrottle = link == ShengWifiLinkUp && nw_wifi_bss_count() > 0 &&
+                              (psMode == 1u || psMode == 2u || sheng_power_read_mode() == SHENG_PM_LOW_POWER) &&
                               gLastPsScanMs != 0u && now >= gLastPsScanMs && (now - gLastPsScanMs) < 60000u;
       if (psThrottle || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
@@ -811,13 +827,14 @@ int apple80211(bool set, apple80211req &rq) {
       } else {
         mode = static_cast<uint32_t>(rq.req_val);
       }
-      if (mode > 2u) return EINVAL;
+      if (mode > 7u) return EINVAL;
       const uint32_t prev = __atomic_exchange_n(&gPowerSaveMode, mode, __ATOMIC_ACQ_REL);
       if (mode != 0u && prev == 0u) nw_wifi_buffer_pool_trim();
       log(6, "wifi-net: powersave set %u (pm=%u)", mode, sheng_power_read_mode());
       return 0;
     }
-    case kScanCacheClear: case kLocale: case kCountryCode: case kAuthType: case kCipherKey: return 0;
+    case kScanCacheClear: memset(&gAir, 0, sizeof gAir); gLastPsScanMs = 0; return 0;
+    case kLocale: case kCountryCode: case kAuthType: case kCipherKey: return 0;
     case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
     case kVirtualIfState: {
       // Verified 26C5035r setVIRTUAL_IF_STATE: 20-byte apple80211_virtual_if_state
