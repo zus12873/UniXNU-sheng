@@ -284,6 +284,7 @@ uint32_t gFloorKHz;
 uint32_t gEFloorKHz = 768000;
 unsigned gBoostMs, gFrameMs, gFramePct, gFramePctP, gFramePctPrime;
 bool gHidBoost = true;
+bool gD0HidBoost = true;
 bool gBoostEnabled;
 bool gMemBcmEnabled = true;
 bool gThermalLegacy = false;
@@ -1059,9 +1060,9 @@ void governorThread(void *, wait_result_t) {
         else d1ClipHoldNs = d1ClipHoldNs > ns ? d1ClipHoldNs - ns : 0;
         const bool d2Clipped = d2ClippedNow || d1ClipHoldNs > 0;
         const bool hasRenderTelemetry = (&sheng_sched_has_active_gpu_render != nullptr);
+        const bool hasGpuRender = hasRenderTelemetry && sheng_sched_has_active_gpu_render();
         bool renderFraming = framing;
         if (hasRenderTelemetry) {
-            const bool hasGpuRender = sheng_sched_has_active_gpu_render();
             const int primeCpu = (&sheng_edge_prime_cpu != nullptr) ? sheng_edge_prime_cpu : 7;
             const bool primeIsRender = (&sheng_sched_cpu_running_role != nullptr) &&
                 primeCpu >= 0 && sheng_sched_cpu_running_role(primeCpu) >= 3u;
@@ -1143,9 +1144,18 @@ void governorThread(void *, wait_result_t) {
                 } else if (policy.allow_quiet_floor && quietNs[d] < 192000000ull) {
                     while (want < effMax && l.khz[want] * 2 < l.khz[effMax]) ++want;
                 }
-            } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
-                // Keep CPU0-2 (A510/E, which services default GIC SPIs) above 307 MHz to avoid 125 ms spinlock timeouts.
-                while (want < effMax && l.khz[want] < gEFloorKHz) ++want;
+            } else {
+                if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
+                    // Keep CPU0-2 (A510/E, which services default GIC SPIs) above 307 MHz to avoid 125 ms spinlock timeouts.
+                    while (want < effMax && l.khz[want] < gEFloorKHz) ++want;
+                }
+                // Desktop HID burst: lift A510 (independent VDD_APC0 rail) floor to ~75% effMax (~1.5 GHz)
+                // so synchronous XPC daemons (cfprefsd/lsd/tccd/runningboardd) do not stall ExtensionKit/UI clicks.
+                // Suppressed during active GPU render (gaming), LPM, panel-off, or thermal pressure.
+                if (gD0HidBoost && boost && policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL &&
+                    !hasGpuRender && !panelOff && effPressure == 0u && powerMode == SHENG_PM_AUTO) {
+                    while (want < effMax && (uint64_t)l.khz[want] * 100ull < (uint64_t)l.khz[effMax] * 75ull) ++want;
+                }
             }
             if (want > effMax) want = effMax;
             // On SM8550 VDD_APC1 is shared by d1 (4xGold) and d2 (1xX3): voting d2 3187.2 MHz turbo
@@ -1416,6 +1426,10 @@ extern "C" void sheng_cpufreq_probe(void) {
     PE_parse_boot_argn("cpufreq-boost-ms", &boostMs, sizeof(boostMs));
     PE_parse_boot_argn("cpufreq-hid-boost", &hidBoost, sizeof(hidBoost));
     gHidBoost = (hidBoost != 0);
+    unsigned d0HidBoost = 1;
+    static const char kArgD0HidBoost[] CF_RO_CONST = "cpufreq-d0-hid-boost";
+    PE_parse_boot_argn(kArgD0HidBoost, &d0HidBoost, sizeof(d0HidBoost));
+    gD0HidBoost = (d0HidBoost != 0);
     PE_parse_boot_argn("cpufreq-frame-ms", &frameMs, sizeof(frameMs));
     gBoostMs = boostMs;
     PE_parse_boot_argn("cpufreq-frame-pct", &framePct, sizeof(framePct));

@@ -121,6 +121,7 @@ void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) {
 }
 static int gGoldShedBootArg = -1;
 static int gD2ShedTurboBootArg = -1;
+static int gD0HidBoostBootArg = -1;
 
 static uint64_t gThermalSampleNsOverride = 0;
 static uint32_t gThermalPeriodMs = 100;
@@ -184,6 +185,12 @@ extern "C" int PE_parse_boot_argn(const char *name, void *out, int size) {
     if (std::strcmp(name, "cpufreq-d2-shed-turbo") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
         if (gD2ShedTurboBootArg < 0) return 0;
         const uint32_t v = static_cast<uint32_t>(gD2ShedTurboBootArg);
+        std::memcpy(out, &v, sizeof v);
+        return 1;
+    }
+    if (std::strcmp(name, "cpufreq-d0-hid-boost") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
+        if (gD0HidBoostBootArg < 0) return 0;
+        const uint32_t v = static_cast<uint32_t>(gD0HidBoostBootArg);
         std::memcpy(out, &v, sizeof v);
         return 1;
     }
@@ -365,6 +372,7 @@ static void cleanup() {
     for (unsigned i = 0; i < 4; ++i) { std::free(gWindows[i]); gWindows[i] = nullptr; }
     gGoldShedBootArg = -1;
     gD2ShedTurboBootArg = -1;
+    gD0HidBoostBootArg = -1;
     armcpu_cpu_init_completed = 1;
     gRecCoreCalls.store(0u, std::memory_order_relaxed);
     gLastRecCoreMask.store(SHENG_CPU_MASK_ALL, std::memory_order_relaxed);
@@ -2106,6 +2114,121 @@ static int desktopFramingNoChokeTest() {
     return 0;
 }
 
+static int d0HidBoostTest() {
+    const unsigned d0L[] = {16, 40, 64, 72, 80, 105};       // 307.2, 768, 1228.8, 1382.4, 1536, 2016 MHz
+    const unsigned d1L[] = {26, 73, 114, 121, 128, 146};    // 499.2, 1401.6, 2188.8, 2323.2, 2457.6, 2803.2 MHz
+    const unsigned d2L[] = {44, 78, 116, 134, 145, 154};    // 844.8, 1497.6, 2227.2, 2572.8, 2784, 2956.8 MHz
+    auto setup = [&](int d0HidArg = -1) {
+        cleanup();
+        initWindows();
+        for (unsigned i = 0; i < 6; ++i) gWindows[0][0x100 / 4 + i] = lutRow(d0L[i]);
+        gWindows[0][0x100 / 4 + 6] = lutRow(d0L[5]);
+        gWindows[0][0x20 / 4] = 105;
+        for (unsigned i = 0; i < 6; ++i) gWindows[1][0x100 / 4 + i] = lutRow(d1L[i]);
+        gWindows[1][0x100 / 4 + 6] = lutRow(d1L[5]);
+        gWindows[1][0x20 / 4] = 146;
+        for (unsigned i = 0; i < 6; ++i) gWindows[2][0x100 / 4 + i] = lutRow(d2L[i]);
+        gWindows[2][0x100 / 4 + 6] = lutRow(166, 1);
+        gWindows[2][0x100 / 4 + 7] = lutRow(166);
+        gWindows[2][0x20 / 4] = 154;
+        std::memset((void *)native_thermal_info, 0, sizeof native_thermal_info);
+        std::memset((void *)native_thermal_over, 0, sizeof native_thermal_over);
+        std::memset((void *)native_thermal_lmh, 0, sizeof native_thermal_lmh);
+        std::memset((void *)native_hid_input_events, 0, sizeof native_hid_input_events);
+        std::memset((void *)native_keyboard_hid_stats, 0, sizeof native_keyboard_hid_stats);
+        native_thermal_info[0] = 2;
+        native_thermal_info[1] = 1;
+        for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = 65000;
+        gThermalPressureLevel = 0;
+        gThermalMemMc = kThermalNone;
+        gAdrenoSubmitExtra = 0;
+        gIncrementSubmitOnSleep = false;
+        gD0HidBoostBootArg = d0HidArg;
+        gHostGpuRenderActive.store(false, std::memory_order_relaxed);
+        gHostPrimeRole.store(0u, std::memory_order_relaxed);
+        sheng_gpu_busy_pm = 0u;
+        configure(4, 0, 0, 1, 0, 0, 0, 0);
+        sheng_cpufreq_probe();
+    };
+    auto runIdleWithClick = [&](bool useKeyboard, unsigned settleSteps, unsigned afterSteps) {
+        gBusySchedule.assign(settleSteps + afterSteps, {0, 0, 0, 0, 0, 0, 0, 0});
+        gSleepCalls = 0;
+        gSleepGated = false;
+        uint32_t preD0 = 0, clickD0 = 0, clickD1 = 0, clickFlag = 0;
+        gOnSleepStep = [&](size_t step) {
+            if (step == settleSteps) {
+                preD0 = gDomain[0].votedKHz;
+                if (useKeyboard) native_keyboard_hid_stats[1] = native_keyboard_hid_stats[1] + 1;
+                else native_hid_input_events[6] = native_hid_input_events[6] + 1;
+            } else if (step == settleSteps + 2) {
+                clickD0 = gDomain[0].votedKHz;
+                clickD1 = gDomain[1].votedKHz;
+                clickFlag = gSnapshot.flags & 1u;
+            }
+        };
+        try { governorThread(nullptr, 0); } catch (const StopSampler &) {}
+        gOnSleepStep = nullptr;
+        return std::array<uint32_t, 4>{preD0, clickD0, clickD1, clickFlag};
+    };
+
+    // 1. Desktop touchpad/keyboard click (!active_gpu_render, AUTO, nominal):
+    //    d0 settles to 768 MHz at idle, lifts to >= 75% of 2016 MHz (1536 MHz) during 1 s HID boost,
+    //    and returns cleanly to 768 MHz after boost expires (> 1.0 s + 64 ms downHold).
+    setup();
+    auto r = runIdleWithClick(true, 10, 150);
+    CHECK(r[0] == 768000);
+    CHECK(r[3] == 1u);
+    CHECK(r[1] == 1536000); // lowest LUT step >= 75% of 2016 MHz (1512 MHz)
+    CHECK(r[2] == 2803200);
+    CHECK(field(lineFor(snapshot(), "d0 "), "vote_khz") == 768000);
+
+    // 2. Desktop touchscreen tap also lifts d0 to 1536 MHz.
+    setup();
+    r = runIdleWithClick(false, 10, 4);
+    CHECK(r[0] == 768000 && r[3] == 1u && r[1] == 1536000);
+
+    // 3. Active GPU render (gaming: active_gpu_render=true): d0 MUST NOT lift (stays 768 MHz), d1 still boosts.
+    setup();
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    r = runIdleWithClick(true, 10, 4);
+    CHECK(r[0] == 768000 && r[3] == 1u && r[1] == 768000 && r[2] == 2803200);
+
+    // 4. Balanced Low Power Mode (SHENG_PM_LOW_POWER): d0 stays 768 MHz.
+    setup();
+    sheng_power_mode = SHENG_PM_LOW_POWER;
+    r = runIdleWithClick(true, 10, 4);
+    CHECK(r[0] == 768000 && r[3] == 1u && r[1] == 768000);
+
+    // 5. Panel-off: no boost at all, d0 stays 768 MHz.
+    setup();
+    native_legacy_panel_off = 1;
+    r = runIdleWithClick(true, 10, 4);
+    CHECK(r[0] == 768000 && r[3] == 0u && r[1] == 768000);
+
+    // 6. Thermal pressure level >= 1: d0 HID boost suppressed (stays 768 MHz).
+    setup();
+    sheng_thermal_pressure_level = 1;
+    r = runIdleWithClick(true, 10, 4);
+    CHECK(r[0] == 768000 && r[3] == 1u && r[1] == 768000);
+
+    // 7. Rollback boot-arg cpufreq-d0-hid-boost=0: suppresses d0 HID boost on desktop while d1 still boosts.
+    setup(0);
+    r = runIdleWithClick(true, 10, 4);
+    CHECK(r[0] == 768000 && r[3] == 1u && r[1] == 768000 && r[2] == 2803200);
+
+    // 8. Thermal cap strictly clamps d0 HID boost when d0 die is hot (98 C -> 73% = 1471.68 MHz -> 1382.4 MHz).
+    setup();
+    native_thermal_now[0] = 98000;
+    r = runIdleWithClick(true, 10, 4);
+    CHECK(r[0] == 768000 && r[3] == 1u && r[1] == 1382400);
+
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    gHostPrimeRole.store(3u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 450u;
+    cleanup();
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::string scenario(argv[1]);
@@ -2129,6 +2252,7 @@ int main(int argc, char **argv) {
     else if (scenario == "e-headroom-policy") result = eHeadroomPolicyTest();
     else if (scenario == "gold-shed-policy") result = goldShedPolicyTest();
     else if (scenario == "desktop-framing-no-choke") result = desktopFramingNoChokeTest();
+    else if (scenario == "d0-hid-boost") result = d0HidBoostTest();
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;

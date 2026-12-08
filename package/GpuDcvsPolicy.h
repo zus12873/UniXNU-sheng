@@ -13,7 +13,10 @@ enum {
     SHENG_GPU_THERMAL_NONE = (-2147483647 - 1),
     SHENG_GPU_PM_AUTO = 0u,
     SHENG_GPU_PM_LOW_POWER = 1u,
-    SHENG_GPU_PM_HIGH_POWER = 2u
+    SHENG_GPU_PM_HIGH_POWER = 2u,
+    SHENG_GPU_DISPLAY_WAKE_OFF = 0u,
+    SHENG_GPU_DISPLAY_WAKE_DESKTOP = 1u,
+    SHENG_GPU_DISPLAY_WAKE_ALWAYS = 2u
 };
 
 #ifdef __APPLE__
@@ -31,6 +34,7 @@ typedef struct {
     uint64_t idle_ns;           /* Quiet span before dropping to floor, default 400 ms */
     uint64_t display_bound_ns;  /* Max age of display fence wait to trigger L8 boost, default 250 ms */
     bool display_wake;          /* Enable display-wait early wake & boost */
+    unsigned display_wake_mode; /* Tri-state policy: 0=off, 1=desktop-only (!active_gpu_render), 2=always */
     bool allow_boost;           /* Enable touch & wake boosts (false in LowPower / PanelOff) */
     int32_t max_mc;             /* GPU cooldown threshold (millidegrees C), default 95000 (95 C) */
     int32_t hyst_mc;            /* Thermal ramp band below max_mc (millidegrees C), default 5000 (5 C -> 90..95 C) */
@@ -101,6 +105,7 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_make_config(
     cfg.idle_ns = (uint64_t)idle_ms * 1000000ull;
     cfg.display_bound_ns = 250000000ull;
     cfg.display_wake = display_wake;
+    cfg.display_wake_mode = display_wake ? SHENG_GPU_DISPLAY_WAKE_ALWAYS : SHENG_GPU_DISPLAY_WAKE_OFF;
     cfg.allow_boost = true;
     cfg.max_mc = (int32_t)max_c * 1000;
     cfg.hyst_mc = (int32_t)hyst_c * 1000;
@@ -108,18 +113,37 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_make_config(
     return cfg;
 }
 
-/* Compute runtime effective DCVS config from boot defaults, power mode, panel-off state, and
- * multi-source thermal pressure level (0=Nominal, 1=Moderate, 2=Heavy, 3=Trapping, 4=Sleeping).
+static inline void sheng_gpu_dcvs_set_display_wake_mode(ShengGpuDcvsConfig *cfg, unsigned mode)
+{
+    if (!cfg) return;
+    if (mode > SHENG_GPU_DISPLAY_WAKE_ALWAYS) mode = SHENG_GPU_DISPLAY_WAKE_ALWAYS;
+    cfg->display_wake_mode = mode;
+    cfg->display_wake = (mode != SHENG_GPU_DISPLAY_WAKE_OFF);
+}
+
+/* Compute runtime effective DCVS config from boot defaults, power mode, panel-off state,
+ * multi-source thermal pressure level (0=Nominal, 1=Moderate, 2=Heavy, 3=Trapping, 4=Sleeping),
+ * and active non-WindowServer GPU renderer state (desktop-only display_wake suppression during gaming).
  * Always allows thermal cooldown down to L1 (220 MHz / 2.14 GB/s). */
-static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config(
+static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config_ex(
     const ShengGpuDcvsConfig *base,
     uint32_t power_mode,
     bool panel_off,
-    uint32_t thermal_level)
+    uint32_t thermal_level,
+    bool active_gpu_render)
 {
     ShengGpuDcvsConfig cfg = *base;
     if (cfg.max_level < 1u || cfg.max_level > SHENG_GPU_TOP) cfg.max_level = SHENG_GPU_TOP;
     cfg.thermal_floor = 1u;
+
+    if (cfg.display_wake_mode == SHENG_GPU_DISPLAY_WAKE_OFF) {
+        cfg.display_wake = false;
+    } else if (cfg.display_wake_mode == SHENG_GPU_DISPLAY_WAKE_DESKTOP) {
+        cfg.display_wake = (!active_gpu_render && thermal_level == 0u &&
+                            power_mode == SHENG_GPU_PM_AUTO && !panel_off);
+    } else {
+        cfg.display_wake = true;
+    }
 
     if (power_mode == SHENG_GPU_PM_LOW_POWER) {
         cfg.floor = 1u;
@@ -169,6 +193,15 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config(
     if (cfg.thermal_floor < 1u) cfg.thermal_floor = 1u;
     if (cfg.thermal_floor > cfg.floor) cfg.thermal_floor = cfg.floor;
     return cfg;
+}
+
+static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config(
+    const ShengGpuDcvsConfig *base,
+    uint32_t power_mode,
+    bool panel_off,
+    uint32_t thermal_level)
+{
+    return sheng_gpu_dcvs_effective_config_ex(base, power_mode, panel_off, thermal_level, false);
 }
 
 static inline unsigned sheng_gpu_dcvs_poll_ms(bool panel_off, bool idle_at_floor, bool trace_perf)

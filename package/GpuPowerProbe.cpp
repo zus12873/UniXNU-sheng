@@ -1926,8 +1926,10 @@ volatile uint32_t native_gpu_dcvs_extra[5];
 // Live 3-window (~48 ms) GPU busy share in per mille (0..1000) for CpuFreqProbe workload classification.
 volatile uint32_t sheng_gpu_busy_pm;
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
+extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
+bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
 extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
@@ -2050,13 +2052,15 @@ void gpuPerfTick(uint64_t busyTicks) {
 }
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
-    const ShengGpuDcvsConfig baseCfg = sheng_gpu_dcvs_make_config(
+    const unsigned displayWakeMode = bootArg("gpu-dcvs-display-wake", SHENG_GPU_DISPLAY_WAKE_DESKTOP);
+    ShengGpuDcvsConfig baseCfg = sheng_gpu_dcvs_make_config(
         bootArg("gpu-dcvs-min", 3),
         bootArg("gpu-dcvs-active-min", 3),
         bootArg("gpu-dcvs-idle-ms", 400),
-        bootArg("gpu-dcvs-display-wake", 0) != 0,
+        displayWakeMode != SHENG_GPU_DISPLAY_WAKE_OFF,
         bootArg("gpu-dcvs-max-c", 95),
         bootArg("gpu-dcvs-hyst-c", 5));
+    sheng_gpu_dcvs_set_display_wake_mode(&baseCfg, displayWakeMode);
     ShengGpuDcvsConfig cfg = baseCfg;
     gDcvsDisplayWake = cfg.display_wake;
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x23b0e), 0xff000000u);
@@ -2083,7 +2087,19 @@ void gpuDcvsThread(void *, wait_result_t) {
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
     nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 1000) * 1000000, &boostAbs);
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
-    uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
+    static const char kArgHidBoost[] GP_RO_CONST = "gpu-dcvs-hid-boost";
+    const bool hidBoost = bootArg(kArgHidBoost, 1) != 0;
+    // Mirror CpuFreqProbe.cpp hidActivity(): touchscreen reports ([6]), plus when gpu-dcvs-hid-boost=1 (default):
+    // hardware/home button HID events ([4], [5]; excluding [3] idle tick) and keyboard/touchpad reports (native_keyboard_hid_stats[1]).
+    auto hidActivity = [&]() -> uint32_t {
+        uint32_t count = &native_hid_input_events ? native_hid_input_events[6] : 0u;
+        if (hidBoost) {
+            if (&native_hid_input_events) count += native_hid_input_events[4] + native_hid_input_events[5];
+            if (&native_keyboard_hid_stats) count += static_cast<uint32_t>(native_keyboard_hid_stats[1]);
+        }
+        return count;
+    };
+    uint32_t hidCount = hidActivity();
     auto gpuSubmits = []() -> uint32_t {
         if (&native_adreno_submit_count) return native_adreno_submit_count();
         if (!&native_adreno_method_stats) return 0;
@@ -2162,7 +2178,9 @@ void gpuDcvsThread(void *, wait_result_t) {
             __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0;
         const uint32_t thermLevel = &sheng_thermal_pressure_level
             ? __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE) : 0u;
-        cfg = sheng_gpu_dcvs_effective_config(&baseCfg, powerMode, panelOff, thermLevel);
+        const bool activeGpuRender = (&sheng_sched_has_active_gpu_render != nullptr) &&
+            sheng_sched_has_active_gpu_render();
+        cfg = sheng_gpu_dcvs_effective_config_ex(&baseCfg, powerMode, panelOff, thermLevel, activeGpuRender);
         gDcvsDisplayWake = cfg.display_wake;
         if (active) {
             idleSince = t;
@@ -2174,9 +2192,10 @@ void gpuDcvsThread(void *, wait_result_t) {
                 }
             }
         }
-        if (boostAbs && &native_hid_input_events && native_hid_input_events[6] != touches) {
-            touches = native_hid_input_events[6];
-            if (cfg.allow_boost) {
+        const uint32_t nowHid = hidActivity();
+        if (nowHid != hidCount) {
+            hidCount = nowHid;
+            if (boostAbs && cfg.allow_boost) {
                 if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
                 touchEnd = t + boostAbs;
             }

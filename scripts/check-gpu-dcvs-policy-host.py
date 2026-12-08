@@ -140,17 +140,91 @@ void testThermalCooldownToL1AndPressureCeilings() {
         CHECK(res.want == expectedMax[lvl]);
     }
 }
+
+void testDesktopAwareTriStateDisplayWake() {
+    // Mode 1 (default): desktop-only display-wake (active_min=3, idle_ms=400).
+    auto base = sheng_gpu_dcvs_make_config(3, 3, 400, true, 95, 5);
+    sheng_gpu_dcvs_set_display_wake_mode(&base, SHENG_GPU_DISPLAY_WAKE_DESKTOP);
+    CHECK(base.display_wake_mode == SHENG_GPU_DISPLAY_WAKE_DESKTOP && base.display_wake);
+
+    // Desktop idle/click (!active_gpu_render, AUTO, !panel_off, thermal_level=0):
+    // eligible to wake out of 100 ms sleep at L3, boosts to L8 (680 MHz) when disp_age <= 250 ms,
+    // and drops cleanly back to L3 after 400 ms idle.
+    const auto desk = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0, false);
+    CHECK(desk.display_wake && desk.allow_boost && desk.floor == 3 && desk.active_floor == 3);
+    CHECK(sheng_gpu_dcvs_eligible(&desk, false, 60000, 3));
+    ShengGpuDcvsState st = {};
+    auto in = makeIn(3);
+    in.disp_age_ns = 10000000ull; // 10 ms <= 250 ms
+    auto d = sheng_gpu_dcvs_decide(&desk, &in, &st);
+    CHECK(d.want == SHENG_GPU_TOP && d.reason == 1 && d.display_boosted);
+
+    // After 400 ms quiet, drops cleanly back to L3 floor.
+    in = makeIn(8);
+    in.span_active = 0;
+    in.active = false;
+    in.busy_active = false;
+    in.sum_busy = 0;
+    in.quiet_ns = 400000000ull;
+    in.disp_age_ns = 400000000ull;
+    d = sheng_gpu_dcvs_decide(&desk, &in, &st);
+    CHECK(d.want == 3 && d.rested && d.reason == 4 && !d.display_boosted);
+
+    // Sustained 3D gaming (active_gpu_render=true): display_wake suppressed, preserving PR #177 smooth DCVS.
+    const auto game = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0, true);
+    CHECK(!game.display_wake && game.allow_boost);
+    CHECK(!sheng_gpu_dcvs_eligible(&game, false, 60000, 3));
+    st = {};
+    in = makeIn(3);
+    in.disp_age_ns = 5000000ull;
+    d = sheng_gpu_dcvs_decide(&game, &in, &st);
+    CHECK(d.want == 3 && !d.display_boosted);
+
+    // Mode 1 also suppressed under LPM, HIGH_POWER, panel_off, and thermal_level >= 1.
+    CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_LOW_POWER, false, 0, false).display_wake);
+    CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_HIGH_POWER, false, 0, false).display_wake);
+    CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, true, 0, false).display_wake);
+    for (uint32_t lvl = 1; lvl <= 4; ++lvl) {
+        CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, lvl, false).display_wake);
+    }
+
+    // Rollback mode 0 (OFF): always disabled even on nominal AUTO desktop.
+    sheng_gpu_dcvs_set_display_wake_mode(&base, SHENG_GPU_DISPLAY_WAKE_OFF);
+    CHECK(base.display_wake_mode == SHENG_GPU_DISPLAY_WAKE_OFF && !base.display_wake);
+    const auto off = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0, false);
+    CHECK(!off.display_wake && !sheng_gpu_dcvs_eligible(&off, false, 60000, 3));
+
+    // Mode 2 (ALWAYS): active on desktop AND gaming (AUTO/HIGH_POWER, nominal), still suppressed by LPM/panel_off/thermal.
+    sheng_gpu_dcvs_set_display_wake_mode(&base, SHENG_GPU_DISPLAY_WAKE_ALWAYS);
+    CHECK(base.display_wake_mode == SHENG_GPU_DISPLAY_WAKE_ALWAYS && base.display_wake);
+    const auto alwaysGame = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0, true);
+    CHECK(alwaysGame.display_wake && sheng_gpu_dcvs_eligible(&alwaysGame, false, 60000, 3));
+    st = {};
+    in = makeIn(3);
+    in.disp_age_ns = 5000000ull;
+    d = sheng_gpu_dcvs_decide(&alwaysGame, &in, &st);
+    CHECK(d.want == SHENG_GPU_TOP && d.display_boosted);
+    CHECK(sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_HIGH_POWER, false, 0, true).display_wake);
+    CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_LOW_POWER, false, 0, false).display_wake);
+    CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, true, 0, false).display_wake);
+    CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 1, false).display_wake);
+
+    // Out-of-range mode clamps safely to ALWAYS.
+    sheng_gpu_dcvs_set_display_wake_mode(&base, 99u);
+    CHECK(base.display_wake_mode == SHENG_GPU_DISPLAY_WAKE_ALWAYS && base.display_wake);
+}
 } // namespace
 
 int main() {
     testBalancedLowPower();
     testPanelOffPolicy();
     testThermalCooldownToL1AndPressureCeilings();
+    testDesktopAwareTriStateDisplayWake();
     if (gFails) {
         std::fprintf(stderr, "gpu_dcvs_policy_extended_host: %d failures\n", gFails);
         return 1;
     }
-    std::printf("PASS: gpu_dcvs_policy_extended_host (LPM, PanelOff, Thermal L1, Pressure ceilings)\n");
+    std::printf("PASS: gpu_dcvs_policy_extended_host (LPM, PanelOff, Thermal L1, Pressure ceilings, Tri-state DisplayWake)\n");
     return 0;
 }
 """
