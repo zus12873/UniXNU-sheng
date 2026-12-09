@@ -452,6 +452,49 @@ static void test_game_knee_policy(void)
     assert(sheng_game_knee_l3_cap_khz(85999, 1, 1) == 1651200u);
     assert(sheng_game_knee_l3_cap_khz(86000, 1, 1) == 1536000u);
     assert(sheng_game_knee_l3_cap_khz(96000, 1, 1) == 1536000u);
+
+    /* GPU-bound gaming caps CPU mem_bcm to tier 1; disabled/inactive or already <= 1 keeps policy max. */
+    assert(sheng_game_knee_mem_bcm_max_tier(0, 1, 2u) == 2u);
+    assert(sheng_game_knee_mem_bcm_max_tier(1, 0, 2u) == 2u);
+    assert(sheng_game_knee_mem_bcm_max_tier(1, 1, 2u) == 1u);
+    assert(sheng_game_knee_mem_bcm_max_tier(1, 1, 1u) == 1u);
+    assert(sheng_game_knee_mem_bcm_max_tier(1, 1, 0u) == 0u);
+}
+
+static void test_battery_thermal_bypass_policy(void)
+{
+    uint8_t active = 0u;
+
+    /* Manual user charge limit always wins and clears automatic bypass state. */
+    active = 1u;
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 85u, 1, 95, 82000) == 85u);
+    assert(active == 0u);
+
+    /* Disabled, on battery, invalid SoC, or missing thermal reading stays off. */
+    assert(sheng_battery_thermal_bypass_update(&active, 0, 0u, 1, 95, 82000) == 0u && active == 0u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 0, 95, 82000) == 0u && active == 0u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, -1, 82000) == 0u && active == 0u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 95, THERMAL_NONE) == 0u && active == 0u);
+
+    /* Below entry thresholds (SoC < 85% or temp < 75 C): stays off. */
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 84, 80000) == 0u && active == 0u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 90, 74999) == 0u && active == 0u);
+
+    /* Entry at SoC >= 85% and temp >= 75 C returns constant 80% bypass limit. */
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 85, 75000) == 80u && active == 1u);
+
+    /* Hysteresis holds in 68..74.9 C and SoC 80..84%. */
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 80, 68000) == 80u && active == 1u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 100, 70000) == 80u && active == 1u);
+
+    /* Exits when temp drops below 68 C. */
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 90, 67999) == 0u && active == 0u);
+
+    /* Re-enters and exits cleanly when SoC drops below 80% or AC disconnects. */
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 90, 78000) == 80u && active == 1u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 79, 78000) == 0u && active == 0u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 90, 78000) == 80u && active == 1u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 0, 90, 78000) == 0u && active == 0u);
 }
 
 int main(void)
@@ -463,6 +506,7 @@ int main(void)
     test_gold_shed_policy();
     test_gold_shed_mt_release();
     test_game_knee_policy();
+    test_battery_thermal_bypass_policy();
     test_gpu_thermal_and_dcvs();
     test_snapshot_freshness();
     printf("PASS: thermal_policy_host (CPU E-first shedding, ACK P curves, gold shed + MT release, game knee, DDR hyst, GPU DCVS & thermal ceiling)\n");

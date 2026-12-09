@@ -274,6 +274,49 @@ static inline uint32_t sheng_game_knee_l3_cap_khz(
     return (p_hot_mc != THERMAL_NONE && p_hot_mc >= 86000) ? 1536000u : 1651200u;
 }
 
+/* CPU mem_bcm DDR tier ceiling during truly GPU-bound rendering.
+ * GPU DCVS independently votes DDR bandwidth via GMU HFI; capping CPU mem_bcm to tier 1
+ * (34.4 GB/s without redundant ACV perfmode) reduces SoC/DDR heat while preserving tier 2
+ * for pure CPU workloads and CPU-saturated scenes (game_knee_active == 0). */
+static inline uint32_t sheng_game_knee_mem_bcm_max_tier(
+    int enabled,
+    int game_knee_active,
+    uint32_t policy_max_tier)
+{
+    if (!enabled || !game_knee_active || policy_max_tier <= 1u) return policy_max_tier;
+    return 1u;
+}
+
+/* Automatic PMIC thermal charging-bypass policy (via Xiaomi XM_PROP_SMART_CHG 0x70).
+ * Manual user_limit_pct (> 0) always takes precedence and clears automatic bypass state.
+ * Otherwise, when on external power with SoC >= 85% and max SoC temp >= 75 C, returns 80%
+ * (within [60, 95], constant to avoid GLINK chatter) so PMIC pauses charging and powers
+ * VSYS directly from the adapter; exits with hysteresis when SoC < 80% or temp < 68 C. */
+static inline uint32_t sheng_battery_thermal_bypass_update(
+    uint8_t *active,
+    int enabled,
+    uint32_t user_limit_pct,
+    int external_connected,
+    int soc_pct,
+    int32_t max_soc_mc)
+{
+    if (!active) return user_limit_pct;
+    if (user_limit_pct != 0u) {
+        *active = 0u;
+        return user_limit_pct;
+    }
+    if (!enabled || !external_connected || soc_pct < 0 || max_soc_mc == THERMAL_NONE) {
+        *active = 0u;
+        return 0u;
+    }
+    if (!*active) {
+        if (soc_pct >= 85 && max_soc_mc >= 75000) *active = 1u;
+    } else {
+        if (soc_pct < 80 || max_soc_mc < 68000) *active = 0u;
+    }
+    return *active ? 80u : 0u;
+}
+
 /* R6: LMh/load-reactive Gold (d1) anti-overvoltage cap protecting Prime X3 (d2) on shared VDD_APC1.
  * During active framing when Prime X3 (d2) is loaded (>= 750 pm), 4 busy Gold cores voting 2.80 GHz
  * blow VDD_APC1's HW LMh power/current budget and clip BOTH d1 (down to 1920-2188 MHz) and d2 (down

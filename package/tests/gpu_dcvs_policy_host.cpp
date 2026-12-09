@@ -158,21 +158,20 @@ void testThermalHeadroomAndCoolingHysteresis() {
     d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
     CHECK(d.want == 8 && !d.warm_capped && !d.cooling_sample && !st.cooling);
 
-    // 90.4 C: rounded headroom keeps full 680 MHz (L8), no premature drop right above 90 C
-    in.gpu_mc = 90400;
+    // 90.6 C: rounded headroom keeps full 680 MHz (L8), no premature drop right above 90 C
+    in.gpu_mc = 90600;
     d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
     CHECK(d.want == 8 && !d.warm_capped && !st.cooling);
 
-    // 91.0 C -> L7 (615 MHz), 92.0 C -> L6 (550 MHz), 93.0 C -> L5 (475 MHz), 94.0 C -> L4 (401 MHz), 94.6 C -> L3 (348 MHz)
+    // Warm band eases across 4 steps down to warm_floor = L4 (401 MHz), avoiding steep mid-band drops
     const struct { int32_t mc; unsigned expect; } ladder[] = {
-        {91000, 7}, {92000, 6}, {93000, 5}, {94000, 4}, {94600, 3},
+        {91000, 7}, {92000, 6}, {93200, 5}, {94600, 4},
     };
     for (const auto &pt : ladder) {
         in.gpu_mc = pt.mc;
         d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
         CHECK(d.want == pt.expect && d.warm_capped && !d.cooling_sample && !st.cooling);
     }
-
     // 95.0 C enters cooling latch -> floor L3
     in.gpu_mc = 95000;
     d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
@@ -196,6 +195,17 @@ void testThermalHeadroomAndCoolingHysteresis() {
     CHECK(d.want == 8 && !st.cooling && !d.cooling_sample && !d.warm_capped);
     CHECK(sheng_gpu_dcvs_eligible(&cfg, st.cooling, SHENG_GPU_THERMAL_NONE, 3));
     CHECK(!sheng_gpu_dcvs_eligible(&cfg, st.cooling, SHENG_GPU_THERMAL_NONE, 8));
+
+    // Runtime effective config (thermal_floor=1): warm band still floors at L4, hard cooldown drops to L1
+    auto cfgLowFloor = cfg;
+    cfgLowFloor.thermal_floor = 1;
+    st = {};
+    in.gpu_mc = 94600;
+    d = sheng_gpu_dcvs_decide(&cfgLowFloor, &in, &st);
+    CHECK(d.want == 4 && d.warm_capped && !d.cooling_sample && !st.cooling);
+    in.gpu_mc = 95000;
+    d = sheng_gpu_dcvs_decide(&cfgLowFloor, &in, &st);
+    CHECK(d.want == 1 && d.cooling_sample && st.cooling);
 }
 } // namespace
 

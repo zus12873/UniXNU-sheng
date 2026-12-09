@@ -299,8 +299,9 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
 
     /* Smooth thermal headroom envelope using ThermalProbe GPU TSENS:
      * default max_mc=95 C, hyst_mc=5 C (resume_mc=90 C, 15 C below SM8550 110 C critical trip, avoiding throttling during
-     * normal 86-89 C gaming equilibrium). Full top level below 90.5 C, smooth nearest-step cap across 90.5..94.5 C, cooldown >= 95 C
-     * down to thermal_floor (L1 = 220 MHz / 2.14 GB/s under runtime effective config). */
+     * normal 86-89 C gaming equilibrium). Full top level through 90.6 C, smooth nearest-step easing across 90.7..94.9 C down to
+     * warm_floor (L4 = 401 MHz when top >= 4, preventing steep mid-band drops), hard cooldown >= 95 C down to thermal_floor
+     * (L1 = 220 MHz / 2.14 GB/s under runtime effective config) until <= 90 C. */
     const int32_t resume_mc = cfg->max_mc - cfg->hyst_mc;
     if (in->gpu_mc != SHENG_GPU_THERMAL_NONE) {
         if (in->gpu_mc >= cfg->max_mc) st->cooling = true;
@@ -312,10 +313,11 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
             }
             out.cooling_sample = true;
         } else if (in->gpu_mc > resume_mc) {
+            const unsigned warm_floor = (top >= 4u && tfloor < 4u) ? 4u : tfloor;
             const uint32_t headroom = (uint32_t)(cfg->max_mc - in->gpu_mc);
-            const uint32_t span_levels = top > tfloor ? (uint32_t)(top - tfloor) : 0u;
+            const uint32_t span_levels = top > warm_floor ? (uint32_t)(top - warm_floor) : 0u;
             const uint32_t step = (span_levels * headroom + (uint32_t)cfg->hyst_mc / 2u) / (uint32_t)cfg->hyst_mc;
-            unsigned limit = tfloor + (unsigned)step;
+            unsigned limit = warm_floor + (unsigned)step;
             if (limit > top) limit = top;
             if (out.want > limit) {
                 out.want = limit;

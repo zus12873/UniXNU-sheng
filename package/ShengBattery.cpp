@@ -34,8 +34,11 @@ extern "C" {
 #include "ShengChargeAuth.h"
 #include "ShengPenPower.h"
 #include "ShengPowerPolicy.h"
+#include "ThermalProbe.h"
+#include "ThermalPolicy.h"
 }
 
+extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" {volatile int32_t sheng_battery_ac_connected = -1;}
 
@@ -104,8 +107,8 @@ class ShengBattery : public IOPMPowerSource {
     ShengAcDebounce acDebounce;
     IOTimerEventSource *acDebounceTimer = nullptr;
     bool acDebounceArmed = false;
-    bool serialPublished = false, lastChargeFaulted = false;
-    uint8_t lastSmartChgMode = 0, lastSmartChgPct = 0;
+    bool serialPublished = false, lastChargeFaulted = false, thermalBypassEnabled = true;
+    uint8_t lastSmartChgMode = 0, lastSmartChgPct = 0, thermalBypassActive = 0;
     ShengChargeAuth auth;
     ShengPenPower penPower;
     IOTimerEventSource *penTimer = nullptr;
@@ -215,7 +218,27 @@ class ShengBattery : public IOPMPowerSource {
         static const char kModeOff[] SHENG_BAT_DC = "off";
         static const char kModeNav[] SHENG_BAT_DC = "nav";
         static const char kModeGlobal[] SHENG_BAT_DC = "global";
-        const uint32_t limit = sheng_power_read_charge_limit();
+        const uint32_t userLimit = sheng_power_read_charge_limit();
+        uint32_t limit = userLimit;
+        if (userLimit == 0u) {
+            ShengBatterySnapshot s;
+            sheng_battmgr_snapshot(&bm, &s);
+            int32_t maxSocMc = THERMAL_NONE;
+            ShengThermalBoostSnapshot tsnap;
+            if (&sheng_thermal_boost_snapshot && sheng_thermal_boost_snapshot(&tsnap)) {
+                for (unsigned d = 0; d < 3; ++d) {
+                    if (tsnap.cpu_mc[d] != THERMAL_NONE && (maxSocMc == THERMAL_NONE || tsnap.cpu_mc[d] > maxSocMc))
+                        maxSocMc = tsnap.cpu_mc[d];
+                }
+                if (tsnap.gpu_mc != THERMAL_NONE && (maxSocMc == THERMAL_NONE || tsnap.gpu_mc > maxSocMc))
+                    maxSocMc = tsnap.gpu_mc;
+            }
+            limit = sheng_battery_thermal_bypass_update(
+                &thermalBypassActive, thermalBypassEnabled ? 1 : 0, userLimit,
+                (s.external_known && s.external) ? 1 : 0, s.present ? s.percent : -1, maxSocMc);
+        } else {
+            thermalBypassActive = 0u;
+        }
         sheng_battmgr_set_charge_limit(&bm, limit);
         const uint8_t activeMode = bm.charge_suspended_by_us ? (bm.smart_chg_mode ? bm.smart_chg_mode : 1u) : 0u;
         const uint8_t activePct = bm.charge_suspended_by_us ? bm.smart_chg_applied_pct : 0u;
@@ -694,6 +717,10 @@ public:
         uint32_t authentication = 1;
         PE_parse_boot_argn("charge-auth", &authentication, sizeof authentication);
         chargeAuthEnabled = authentication != 0;
+        static const char kArgThermalBypass[] SHENG_BAT_DC = "battery-thermal-bypass";
+        uint32_t thermalBypass = 1;
+        PE_parse_boot_argn(kArgThermalBypass, &thermalBypass, sizeof thermalBypass);
+        thermalBypassEnabled = thermalBypass != 0;
         sheng_charge_auth_init(&auth, chargeAuthEnabled ? &kChargeCrypto : nullptr);
         uint32_t ma = 0;
         if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;

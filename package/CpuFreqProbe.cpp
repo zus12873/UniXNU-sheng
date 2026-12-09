@@ -1318,13 +1318,15 @@ void governorThread(void *, wait_result_t) {
             uint32_t wantTier = 0;
             if (framing || busy[2] >= 700 || busy[1] >= 700 || sumBusy >= 2400) wantTier = 2;
             else if (busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 1200) wantTier = 1;
-            if (wantTier > policy.mem_bcm_max_tier) wantTier = policy.mem_bcm_max_tier;
+            const uint32_t maxMemTier = sheng_game_knee_mem_bcm_max_tier(
+                (!gThermalLegacy && gGameKneeEnabled) ? 1 : 0, gameKneeActive ? 1 : 0, policy.mem_bcm_max_tier);
+            if (wantTier > maxMemTier) wantTier = maxMemTier;
             if (wantTier > memTier) {
                 memDownNs = 0;
                 if (applyMemBcmTier(wantTier)) memTier = wantTier;
             } else if (wantTier < memTier) {
                 memDownNs += ns;
-                if (memTier > policy.mem_bcm_max_tier || memDownNs >= 960000000ull) {
+                if (memTier > maxMemTier || memDownNs >= 960000000ull) {
                     if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDownNs = 0; }
                 }
             } else {
