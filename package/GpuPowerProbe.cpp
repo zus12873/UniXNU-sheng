@@ -376,6 +376,11 @@ bool gxOn() {
     gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGxStatus, &v);
     return !(v & 3);
 }
+bool gmuAhbClean() {
+    uint32_t status = 0;
+    if (gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(0x23b13), &status)) return false;
+    return (status & 3u) == 0u;
+}
 int ringWrite(void *, uint32_t reg, uint32_t value) {
     return gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuGpu, size_t(reg) * 4, value);
 }
@@ -404,6 +409,11 @@ int preemptWrite(void *, uint32_t reg, uint32_t value) {
 }
 // The CP's preemption, as the board sees it: [0] set up (0 yes), [1] CP_SW interrupts seen, [2] the last such RBBM_INT_0_STATUS word.
 extern "C" {volatile uint32_t native_gpu_preempt[8];}
+// Fatal/error RBBM_INT_0_STATUS interrupts captured immediately in gpuIrq (before GX AHB can lock up):
+// [0] count, [1] last status, [2] OR of all seen fault statuses, [3] GMU kGxStatus, [4] GMU AO_IRQ_STATUS,
+// [5] GMU AHB_FENCE_STATUS, [6] Ring0 DRAM shadow rptr, [7] Ring0 DRAM completed fence.
+extern "C" {volatile uint32_t native_gpu_fault_irq[8];}
+extern "C" void native_gpu_trace_record(uint32_t event, uint32_t pid, const uint64_t *values, uint32_t count) __attribute__((weak));
 extern "C" bool native_adreno_preempt_irq() __attribute__((weak));   // NativeAdrenoPublish.cpp
 extern "C" void native_adreno_gpu_interrupt(uint32_t status) __attribute__((weak));   // NativeAdrenoPublish.cpp: asks for the completion pass
 // The ring, memptrs and lists are Normal non-cacheable on both sides (GPU PTE MAIR 0, CPU write-combine): no cache
@@ -742,8 +752,52 @@ extern volatile uint64_t armcpu_spi_unhandled __attribute__((weak));
 }
 volatile uint32_t gIrqLast, gIrqSeen, gIrqEmpty;
 static thread_call_t gPreemptCall;
+static thread_call_t gFaultLogCall;
+bool gFaultIrqEnabled = true;
+// Fault/error bits in A7XX_INT_MASK (0x33d283c2): AHB(1), ATB_ASYNC(6), GPC(7), CP_HW(9),
+// ATB_BUS(22), HANG(23), UCHE_OOB(24), UCHE_TRAP(25), TSB_WRITE(28), FUSE(29).
+constexpr uint32_t kGpuFaultIrqMask =
+    (1u << 1) | (1u << 6) | (1u << 7) | (1u << 9) |
+    (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29);
 static void finishPreemption(thread_call_param_t, thread_call_param_t) {
     (void)native_adreno_preempt_irq();
+}
+static void logFaultIrq(thread_call_param_t, thread_call_param_t) {
+    const uint32_t cnt = native_gpu_fault_irq[0];
+    const uint32_t st = native_gpu_fault_irq[1];
+    const uint32_t gx = native_gpu_fault_irq[3];
+    const uint32_t ao = native_gpu_fault_irq[4];
+    const uint32_t ahb = native_gpu_fault_irq[5];
+    const uint32_t rp = native_gpu_fault_irq[6];
+    const uint32_t fn = native_gpu_fault_irq[7];
+    uint32_t rbbm = 0xdeadbeefu, cpInt = 0xdeadbeefu, cpFault = 0xdeadbeefu, cpProt = 0xdeadbeefu;
+    if (gxOn() && gmuAhbClean()) {
+        rbbm = gpuRd(A740_RBBM_STATUS);
+        cpInt = gpuRd(0x0823);
+        cpFault = gpuRd(A740_CP_HW_FAULT);
+        cpProt = gpuRd(0x0824);
+    }
+    static const char kFmtFault[] GP_RO_CONST =
+        "fault-irq #%u st=%x gx=%x ao=%x ahb=%x r0=%x/%x f=%x R=%x cpi=%x cpf=%x prot=%x";
+    static const char kFmtFaultLog[] GP_RO_CONST = "[adreno fault-irq] %s\n";
+    char text[96];
+    snprintf(text, sizeof text, kFmtFault, cnt, st, gx, ao, ahb, rp, gRing.writePointer(), fn,
+             rbbm, cpInt, cpFault, cpProt);
+    IOLog(kFmtFaultLog, text);
+    if (&native_gpu_trace_record) {
+        uint64_t values[12] = {};
+        strlcpy(reinterpret_cast<char *>(&values[1]), text, sizeof(values) - sizeof(values[0]));
+        native_gpu_trace_record(65u /* GpuTraceProblem */, 0, values, 12);
+    }
+}
+bool ringPendingNoMmio() {
+    const volatile uint32_t *m0 = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
+    if (m0 && (m0[0] != gRing.writePointer() || m0[1] != gRing.lastSubmitted())) return true;
+    if (gPreemptWanted) {
+        const volatile uint32_t *m1 = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[10]);
+        if (m1 && (m1[0] != gRing1.writePointer() || m1[1] != gRing1.lastSubmitted())) return true;
+    }
+    return false;
 }
 void gpuIrq(void *) {
     // a6xx_irq: read RBBM_INT_0_STATUS and clear it through RBBM_INT_CLEAR_CMD before anything else, so the level line drops
@@ -756,6 +810,25 @@ void gpuIrq(void *) {
     gIrqCount = gIrqCount + 1;
     gIrqEmpty = status ? 0 : gIrqEmpty + 1;
     if (gIrqEmpty > 100000) gpuWr(A740_RBBM_INT_0_MASK, 0);
+    if (gFaultIrqEnabled && (status & kGpuFaultIrqMask)) {
+        const uint32_t n = native_gpu_fault_irq[0] + 1u;
+        native_gpu_fault_irq[0] = n;
+        native_gpu_fault_irq[1] = status;
+        native_gpu_fault_irq[2] = native_gpu_fault_irq[2] | status;
+        uint32_t gx = 0xdeadbeefu, ao = 0xdeadbeefu, ahb = 0xdeadbeefu;
+        gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGxStatus, &gx);
+        gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(0x23b03), &ao);
+        gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(0x23b13), &ahb);
+        native_gpu_fault_irq[3] = gx;
+        native_gpu_fault_irq[4] = ao;
+        native_gpu_fault_irq[5] = ahb;
+        const volatile uint32_t *m0 = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
+        native_gpu_fault_irq[6] = m0 ? m0[0] : 0u;
+        native_gpu_fault_irq[7] = m0 ? m0[1] : 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (n >= 4u) gpuWr(A740_RBBM_INT_0_MASK, 0x33d283c2u & ~kGpuFaultIrqMask);
+        if (gFaultLogCall) thread_call_enter(gFaultLogCall);
+    }
     // The CP finished a context switch (RBBM_INT_0_MASK bit 8, CP_SW, as a6xx_irq's a6xx_preempt_irq): the driver gives the ring the
     // CP moved to its write pointer. Every other source keeps the fence waiters' own polling.
     if (status & (1u << 8)) {
@@ -806,6 +879,15 @@ void irqAndTimer() {
     if (&native_adreno_preempt_irq && !gPreemptCall)
         gPreemptCall = thread_call_allocate_with_options(finishPreemption, nullptr,
             THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+    if (!gFaultLogCall)
+        gFaultLogCall = thread_call_allocate_with_options(logFaultIrq, nullptr,
+            THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+    {
+        unsigned faultIrq = 1;
+        static const char kArgFaultIrq[] GP_RO_CONST = "gpu-fault-irq";
+        PE_parse_boot_argn(kArgFaultIrq, &faultIrq, sizeof faultIrq);
+        gFaultIrqEnabled = (faultIrq != 0);
+    }
     q[0] = armcpu_spi_attach ? uint32_t(armcpu_spi_attach(332, false, gpuIrq, nullptr, &readback, &router)) : 0xdead;
     gIrqAttached = q[0] == 0;
     q[1] = readback;
@@ -2184,6 +2266,8 @@ void gpuDcvsThread(void *, wait_result_t) {
     };
     uint32_t lastSubmits = gpuSubmits();
     bool idle = false, eligible = false, wasSleeping = false;
+    static const char kArgDcvsMmioRptr[] GP_RO_CONST = "gpu-dcvs-mmio-rptr";
+    const bool dcvsMmioRptr = bootArg(kArgDcvsMmioRptr, 0) != 0;
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
     uint64_t floorIdleSince = lastT;
     unsigned sleepMs = 16;
@@ -2225,8 +2309,10 @@ void gpuDcvsThread(void *, wait_result_t) {
         const uint32_t nowSubmits = gpuSubmits();
         const bool submitsChanged = nowSubmits != lastSubmits;
         lastSubmits = nowSubmits;
-        // Work in this window: >= 1% busy, hardware ring pending, or new user submissions (including ring 1 under gpu-preempt=2).
-        const bool ringPending = gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR);
+        // Work in this window: >= 1% busy, ring pending (DRAM shadow by default to avoid 16 ms GX AHB stalls), or new submits.
+        const bool ringPending = dcvsMmioRptr
+            ? (gxOn() && gmuAhbClean() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR))
+            : ringPendingNoMmio();
         const bool active = busyNs * 100 >= ns || ringPending || submitsChanged;
         const bool busyActive = busyNs * 100 >= ns * 3 || ringPending || submitsChanged;
         ++seen;
@@ -2357,7 +2443,8 @@ void heartbeat() {
         }
         uint32_t info = 0;
         gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kG2hInfo, &info);
-        if (gxOn() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR)) {
+        const bool gxSafe = gxOn() && gmuAhbClean() && native_gpu_fault_irq[0] == 0u;
+        if (gxSafe && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR)) {
             // The ring is not drained: where each CP thread is (a6xx.xml A7XX: BV RB_RPTR 0xa66, IB1/IB2 base and remaining dwords
             // 0x928/0x92a and 0x92b/0x92d, BV IB1 0xa6d/0xa70), so a photograph tells which IB and how far into it the CP stopped.
             // Rows are 47 characters, so IB bases show their low 24 bits.
@@ -2383,7 +2470,7 @@ void heartbeat() {
             setRow(2, stall);
             // int-070..099 showed the last submission's coherence sample here once per hang; int-100: the banner's GPUC/GPUW rows carry the write-combine audit, so row 2 keeps the SQE row: PC 0x222/0x1c3 with a zero
             // header is the stale-IB trap of int-065..069, anything else a wait inside the IB.
-        } else if (gxOn()) {
+        } else if (gxSafe) {
             // Without a stall, row 2 shows the coherence samples, so a passing run still shows whether a CPU cache held an IB.
             if (native_adreno_coherence[0]) {
                 char sample[64];
@@ -2403,6 +2490,10 @@ void heartbeat() {
                      gpuRd(A740_RBBM_INT_0_STATUS), gpuRd(A740_CP_HW_FAULT), gpuRd(A740_CP_RB_RPTR), gpuRd(A740_CP_RB_WPTR),
                      mem ? mem[1] : 0, info, gpuFsr(), gfsr, gIrqCount,
                      (unsigned long long)(&armcpu_spi_unhandled ? armcpu_spi_unhandled : 0));
+        } else if (native_gpu_fault_irq[0] != 0u) {
+            static const char kFmtHbFault[] GP_RO_CONST = "H%u flt#%u st=%x gx=%x ahb=%x r0=%x/%x";
+            snprintf(row, sizeof row, kFmtHbFault, t, native_gpu_fault_irq[0], native_gpu_fault_irq[1],
+                     native_gpu_fault_irq[3], native_gpu_fault_irq[5], native_gpu_fault_irq[6], native_gpu_fault_irq[7]);
         } else {
             static const char kFmtHbOff[] GP_RO_CONST = "H%u gx-off g%x";
             snprintf(row, sizeof row, kFmtHbOff, t, info);
@@ -2410,7 +2501,7 @@ void heartbeat() {
         setRow(4, row);
         metalRows();
         registerExecObserver();
-        if (!(gxOn() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR))) gicRow();
+        if (!(gxSafe && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR))) gicRow();
         if (t == 4 || t == 40 || t == 120) ipiSelfTest();
         IOSleep(2000);
     }

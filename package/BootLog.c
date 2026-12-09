@@ -436,6 +436,7 @@ extern volatile uint32_t native_adreno_cp_aperture[4] __attribute__((weak_import
 extern volatile uint32_t native_adreno_cp_image[22] __attribute__((weak_import));
 extern bool native_adreno_preempt_stats(uint32_t *out) __attribute__((weak_import));
 extern volatile uint32_t native_gpu_preempt[8] __attribute__((weak_import));
+extern volatile uint32_t native_gpu_fault_irq[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_switch_count __attribute__((weak_import));
 extern volatile uint32_t native_adreno_window_overflow[4][3] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_client_stats[5][6] __attribute__((weak_import));
@@ -2545,6 +2546,16 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     }
   }
   // Fenced WPTR writes (NativeAdrenoRing.cpp writeWptr): writes, writes dropped at least once, repeated writes, writes still dropped.
+  if (log_gpu_on && (&native_gpu_fault_irq && native_gpu_fault_irq[0])) {
+    static const char kFmtGpuFaultIrq[] __attribute__((section("__DATA_CONST,__const"))) =
+      "[gpu fault-irq] n=%u last=%x seen=%x gx=%x ao=%x ahb=%x r0=%x f=%x";
+    char row[140];
+    snprintf(row, sizeof row, kFmtGpuFaultIrq,
+             native_gpu_fault_irq[0], native_gpu_fault_irq[1], native_gpu_fault_irq[2],
+             native_gpu_fault_irq[3], native_gpu_fault_irq[4], native_gpu_fault_irq[5],
+             native_gpu_fault_irq[6], native_gpu_fault_irq[7]);
+    at = put(out, at, cap, row, sizeof row);
+  }
   if (log_gpu_on && (&native_adreno_wptr_fence && native_adreno_wptr_fence[0])) {
     char row[120];
     snprintf(row, sizeof row, "[gpu wptr] writes=%u dropped=%u repeats=%u lost=%u", native_adreno_wptr_fence[0], native_adreno_wptr_fence[1],
