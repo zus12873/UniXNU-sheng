@@ -123,6 +123,7 @@ static int gGoldShedBootArg = -1;
 static int gD2ShedTurboBootArg = -1;
 static int gD0HidBoostBootArg = -1;
 static int gGameKneeBootArg = -1;
+static int gAntiLmhBootArg = -1;
 
 static uint64_t gThermalSampleNsOverride = 0;
 static uint32_t gThermalPeriodMs = 100;
@@ -198,6 +199,12 @@ extern "C" int PE_parse_boot_argn(const char *name, void *out, int size) {
     if (std::strcmp(name, "cpufreq-game-knee") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
         if (gGameKneeBootArg < 0) return 0;
         const uint32_t v = static_cast<uint32_t>(gGameKneeBootArg);
+        std::memcpy(out, &v, sizeof v);
+        return 1;
+    }
+    if (std::strcmp(name, "cpufreq-anti-lmh") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
+        if (gAntiLmhBootArg < 0) return 0;
+        const uint32_t v = static_cast<uint32_t>(gAntiLmhBootArg);
         std::memcpy(out, &v, sizeof v);
         return 1;
     }
@@ -381,6 +388,7 @@ static void cleanup() {
     gD2ShedTurboBootArg = -1;
     gD0HidBoostBootArg = -1;
     gGameKneeBootArg = -1;
+    gAntiLmhBootArg = -1;
     armcpu_cpu_init_completed = 1;
     gRecCoreCalls.store(0u, std::memory_order_relaxed);
     gLastRecCoreMask.store(SHENG_CPU_MASK_ALL, std::memory_order_relaxed);
@@ -2241,9 +2249,9 @@ static int gameKneePolicyTest() {
     // SM8550-representative LUTs for d0, d1, d2, and L3 (L * 19.2 MHz).
     const unsigned d0L[] = {16, 40, 64, 70, 80, 105};                   // 307.2, 768, 1228.8, 1344, 1536, 2016 MHz
     const unsigned d1L[] = {26, 86, 93, 100, 107, 114, 121, 146};       // 499.2, 1651.2, 1785.6, 1920, 2054.4, 2188.8, 2323.2, 2803.2 MHz
-    const unsigned d2L[] = {44, 100, 110, 121, 131, 154};               // 844.8, 1920, 2112, 2323.2, 2515.2, 2956.8 MHz
+    const unsigned d2L[] = {44, 100, 109, 121, 131, 154};               // 844.8, 1920, 2092.8, 2323.2, 2515.2, 2956.8 MHz
     const unsigned l3L[] = {20, 60, 76, 80, 86, 89};                    // 384, 1152, 1459.2, 1536, 1651.2, 1708.8 MHz
-    auto setup = [&](int gameKneeArg = -1, int32_t tempMc = 75000) {
+    auto setup = [&](int gameKneeArg = -1, int32_t tempMc = 75000, int antiLmhArg = -1) {
         cleanup();
         initWindows();
         for (unsigned i = 0; i < 6; ++i) gWindows[0][0x100 / 4 + i] = lutRow(d0L[i]);
@@ -2272,6 +2280,7 @@ static int gameKneePolicyTest() {
         gAdrenoSubmitExtra = 0;
         gIncrementSubmitOnSleep = true;
         gGameKneeBootArg = gameKneeArg;
+        gAntiLmhBootArg = antiLmhArg;
         gHostGpuRenderActive.store(true, std::memory_order_relaxed);
         gHostPrimeRole.store(3u, std::memory_order_relaxed);
         sheng_gpu_busy_pm = 880u;
@@ -2299,18 +2308,18 @@ static int gameKneePolicyTest() {
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2054400);
     CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1651200);
 
-    // 2. Hot truly GPU-bound AAA (94 C on d1/d2, P-cores NOT saturated: d1/d2=650):
+    // 2. Warm/hot truly GPU-bound AAA (92 C on d1/d2, P-cores NOT saturated: d1/d2=650):
     //    holds raised floors d2=2323.2 MHz, d1=1920.0 MHz, L3=1536.0 MHz (never crushed to 1843 / 1152 MHz!).
-    setup(-1, 94000);
+    setup(-1, 92000);
     text = runN({500, 500, 500, 650, 650, 650, 650, 650}, 10, false);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2323200);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 1920000);
     CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1536000);
 
-    // 3. Crowd-scene MT P-core saturation (gpu_busy_pm=700, all 8 cores saturated at 950 pm, even at 94 C):
-    //    bypasses game_knee AND auto-releases gold_shed (0xBF -> 0xFF = all 8 cores!), keeping d2=2956.8 MHz,
-    //    L3=1708.8 MHz, d0 >= 1344 MHz; and holds 0xFF cleanly when 4 Gold cores spread to 710 pm each!
-    setup(-1, 94000);
+    // 3a. Cool crowd-scene MT P-core saturation (80 C < 86 C, gpu_busy_pm=700, all 8 cores saturated at 950 pm):
+    //     bypasses game_knee, anti-LMh stays OFF (< 86 C), AND auto-releases gold_shed (0xBF -> 0xFF = all 8 cores!),
+    //     keeping d2=2956.8 MHz, L3=1708.8 MHz, d0 >= 1344 MHz; holds 0xFF when 4 Gold cores spread to 710 pm each!
+    setup(-1, 80000);
     sheng_gpu_busy_pm = 700u;
     gWindows[2][0x20 / 4] = 135; // clipped d2 to prove d0 stays >= 1344 MHz even under d2 clip!
     gBusySchedule.clear();
@@ -2326,6 +2335,50 @@ static int gameKneePolicyTest() {
     CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
     CHECK(field(lineFor(text, "d0 "), "vote_khz") >= 1344000);
 
+    // 3b. Wave 1 P3-2: VDD_APC1 smooth anti-LMh soft cap decoupled from gameKneeActive!
+    //     Even when CPU is 100% saturated (d1/d2=950, gameKneeActive=0) and gold_shed=0 (0xFF),
+    //     hot AAA rendering (gpu_busy_pm=700) smoothly caps d2/d1 across 86/90/94 C steps:
+    //       88 C -> d2=2515.2, d1=2188.8; 92 C -> d2=2323.2, d1=2054.4; 94 C -> d2=2092.8, d1=1920.0 MHz.
+    setup(-1, 88000);
+    sheng_gpu_busy_pm = 700u;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12, true);
+    CHECK(lineFor(text, "version=").find("gold_shed=0 rec_mask=0xff") != std::string::npos);
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2515200);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2188800);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
+
+    setup(-1, 92000);
+    sheng_gpu_busy_pm = 700u;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12, true);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2323200);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2054400);
+
+    setup(-1, 94000);
+    sheng_gpu_busy_pm = 700u;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12, true);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2092800);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 1920000);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") >= 1344000);
+
+    // 3c. Rollback boot-arg cpufreq-anti-lmh=0 restores uncapped 2956.8 MHz d2 even at 94 C + gpu_busy_pm=700.
+    setup(-1, 94000, 0);
+    sheng_gpu_busy_pm = 700u;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12, false);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2188800);
+
+    // 3d. Pure CPU non-gaming workload (!active_gpu_render) at 94 C: anti-LMh stays OFF -> full 3187.2 MHz turbo & 2803.2 MHz Gold!
+    setup(-1, 94000);
+    gHostGpuRenderActive.store(false, std::memory_order_relaxed);
+    gHostPrimeRole.store(2u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 800u;
+    gIncrementSubmitOnSleep = false;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 10, false);
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
+
     // 4. Desktop burst & HID_FULL non-regression (!active_gpu_render, low GPU busy):
     //    d2 reaches 3187.2 MHz turbo (single-Gold), d1=2803.2 MHz, L3=1708.8 MHz, d0 HID=1536 MHz.
     setup(-1, 70000);
@@ -2340,16 +2393,16 @@ static int gameKneePolicyTest() {
     CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1536000);
     CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
 
-    // 5. 1T CPU-bound 3D game non-regression (MC120: has_gpu_render=true, gpu_busy_pm=350 < 500):
-    //    game knee stays OFF AND gold_shed STILL parks cpu6 (0xBF), d2=2956.8 MHz, L3=1708.8 MHz.
-    setup(-1, 75000);
+    // 5. 1T CPU-bound 3D game non-regression (MC120: has_gpu_render=true, gpu_busy_pm=350 < 500, even at 94 C):
+    //    game knee & anti-LMh stay OFF AND gold_shed STILL parks cpu6 (0xBF), d2=2956.8 MHz, L3=1708.8 MHz.
+    setup(-1, 94000);
     sheng_gpu_busy_pm = 350u;
     text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12, false);
     CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0xbf") != std::string::npos);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
     CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
 
-    // 6. Boot-arg rollback cpufreq-game-knee=0 even under truly GPU-bound (gpu_busy_pm=900, d1/d2=650):
+    // 6. Boot-arg rollback cpufreq-game-knee=0 even under truly GPU-bound (gpu_busy_pm=900, d1/d2=650, cool 75 C):
     //    game knee stays OFF -> d2 holds full 2956.8 MHz (with HID boost) and L3 stays 1708.8 MHz.
     setup(0, 75000);
     sheng_gpu_busy_pm = 900u;

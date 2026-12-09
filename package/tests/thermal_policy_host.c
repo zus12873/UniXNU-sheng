@@ -497,6 +497,40 @@ static void test_battery_thermal_bypass_policy(void)
     assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 0, 75, 82000) == 0u && active == 0u);
 }
 
+static void test_anti_lmh_soft_cap(void)
+{
+    /* Disabled, non-framing, 1T Minecraft (gpu_busy_pm < 500), unknown temp, or cool (< 86 C): uncapped. */
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 95000, 0, 1, 700u) == 2956800u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 95000, 1, 0, 700u) == 2956800u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 95000, 1, 1, 499u) == 2956800u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, THERMAL_NONE, 1, 1, 700u) == 2956800u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 85999, 1, 1, 700u) == 2956800u);
+    assert(sheng_anti_lmh_cap_khz(1u, 2803200u, 85999, 1, 1, 700u) == 2803200u);
+
+    /* d0 (A510) is always untouched by VDD_APC1 anti-LMh soft cap. */
+    assert(sheng_anti_lmh_cap_khz(0u, 2016000u, 95000, 1, 1, 900u) == 2016000u);
+
+    /* d2 (X3) smooth 3-step ladder: 86..89.9 C -> 2515.2, 90..93.9 C -> 2323.2, >= 94 C -> 2092.8 MHz. */
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 86000, 1, 1, 500u) == 2515200u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 89999, 1, 1, 900u) == 2515200u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 90000, 1, 1, 500u) == 2323200u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 93999, 1, 1, 900u) == 2323200u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 94000, 1, 1, 500u) == 2092800u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 98000, 1, 1, 900u) == 2092800u);
+
+    /* d1 (4xGold) smooth 3-step ladder: 86..89.9 C -> 2188.8, 90..93.9 C -> 2054.4, >= 94 C -> 1920.0 MHz. */
+    assert(sheng_anti_lmh_cap_khz(1u, 2803200u, 86000, 1, 1, 500u) == 2188800u);
+    assert(sheng_anti_lmh_cap_khz(1u, 2803200u, 89999, 1, 1, 900u) == 2188800u);
+    assert(sheng_anti_lmh_cap_khz(1u, 2803200u, 90000, 1, 1, 500u) == 2054400u);
+    assert(sheng_anti_lmh_cap_khz(1u, 2803200u, 93999, 1, 1, 900u) == 2054400u);
+    assert(sheng_anti_lmh_cap_khz(1u, 2803200u, 94000, 1, 1, 500u) == 1920000u);
+    assert(sheng_anti_lmh_cap_khz(1u, 2803200u, 98000, 1, 1, 900u) == 1920000u);
+
+    /* Never raises a lower non_turbo_max_khz (e.g. small test LUT). */
+    assert(sheng_anti_lmh_cap_khz(2u, 2400000u, 95000, 1, 1, 800u) == 2400000u);
+    assert(sheng_anti_lmh_cap_khz(1u, 1800000u, 95000, 1, 1, 800u) == 1800000u);
+}
+
 int main(void)
 {
     test_cpu_thermal_caps();
@@ -506,9 +540,10 @@ int main(void)
     test_gold_shed_policy();
     test_gold_shed_mt_release();
     test_game_knee_policy();
+    test_anti_lmh_soft_cap();
     test_battery_thermal_bypass_policy();
     test_gpu_thermal_and_dcvs();
     test_snapshot_freshness();
-    printf("PASS: thermal_policy_host (CPU E-first shedding, ACK P curves, gold shed + MT release, game knee, DDR hyst, GPU DCVS & thermal ceiling)\n");
+    printf("PASS: thermal_policy_host (CPU E-first shedding, ACK P curves, gold shed + MT release, game knee, anti-LMh soft cap, DDR hyst, GPU DCVS & thermal ceiling)\n");
     return 0;
 }

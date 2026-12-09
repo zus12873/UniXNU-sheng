@@ -287,6 +287,42 @@ static inline uint32_t sheng_game_knee_mem_bcm_max_tier(
     return 1u;
 }
 
+/* Wave 1 P3-2: VDD_APC1 smooth anti-LMh soft cap decoupled from game_knee_active.
+ * Active whenever sustained AAA GPU rendering is running (render_framing != 0 && gpu_busy_pm >= 500)
+ * and P-cluster temperature reaches >= 86 C — even when P-cores are 100% saturated and game_knee
+ * released — so EPSS votes stay below the SM8550 >2.6 GHz V/F cliff instead of slamming into
+ * hardware LMh (which otherwise clips d1/d2 down to 940-1286 / 1363-1708 MHz).
+ *   d2 (X3):      86..89.9 C -> 2515.2 MHz (L=131), 90..93.9 C -> 2323.2 MHz (L=121), >=94 C -> 2092.8 MHz (L=109)
+ *   d1 (4xGold):  86..89.9 C -> 2188.8 MHz (L=114), 90..93.9 C -> 2054.4 MHz (L=107), >=94 C -> 1920.0 MHz (L=100)
+ * Leaves pure CPU (!render_framing), 1T Minecraft (gpu_busy_pm < 500), desktop bursts, and d0 untouched. */
+static inline uint32_t sheng_anti_lmh_cap_khz(
+    unsigned domain,
+    uint32_t non_turbo_max_khz,
+    int32_t p_hot_mc,
+    int enabled,
+    int render_framing,
+    uint32_t gpu_busy_pm)
+{
+    if (!enabled || !render_framing || gpu_busy_pm < 500u ||
+        p_hot_mc == THERMAL_NONE || p_hot_mc < 86000)
+        return non_turbo_max_khz;
+    if (domain == 2u) {
+        if (non_turbo_max_khz < 2500000u) return non_turbo_max_khz;
+        uint32_t cap = 2515200u;
+        if (p_hot_mc >= 94000) cap = 2092800u;
+        else if (p_hot_mc >= 90000) cap = 2323200u;
+        return cap < non_turbo_max_khz ? cap : non_turbo_max_khz;
+    }
+    if (domain == 1u) {
+        if (non_turbo_max_khz < 2000000u) return non_turbo_max_khz;
+        uint32_t cap = 2188800u;
+        if (p_hot_mc >= 94000) cap = 1920000u;
+        else if (p_hot_mc >= 90000) cap = 2054400u;
+        return cap < non_turbo_max_khz ? cap : non_turbo_max_khz;
+    }
+    return non_turbo_max_khz;
+}
+
 /* Automatic PMIC thermal charging-bypass policy (via Xiaomi XM_PROP_SMART_CHG 0x70).
  * Manual user_limit_pct (> 0) always takes precedence and clears automatic bypass state.
  * Otherwise, when on external power with SoC >= 60% and max SoC temp >= 80 C, returns 60%
