@@ -289,9 +289,11 @@ static inline uint32_t sheng_game_knee_mem_bcm_max_tier(
 
 /* Automatic PMIC thermal charging-bypass policy (via Xiaomi XM_PROP_SMART_CHG 0x70).
  * Manual user_limit_pct (> 0) always takes precedence and clears automatic bypass state.
- * Otherwise, when on external power with SoC >= 85% and max SoC temp >= 75 C, returns 80%
- * (within [60, 95], constant to avoid GLINK chatter) so PMIC pauses charging and powers
- * VSYS directly from the adapter; exits with hysteresis when SoC < 80% or temp < 68 C. */
+ * Otherwise, when on external power with SoC >= 60% and max SoC temp >= 80 C, returns 60%
+ * (SHENG_BATTMGR_CHARGE_LIMIT_MIN, constant to avoid GLINK chatter) so PMIC halts 90 W fast
+ * charge pumps and powers VSYS directly from the adapter across the full 60..100% high-heat
+ * fast-charge band while leaving normal desktop 90 W charging (< 75 C) uninterrupted;
+ * exits with 10 C / 2% hysteresis when SoC < 58% or temp < 70 C. */
 static inline uint32_t sheng_battery_thermal_bypass_update(
     uint8_t *active,
     int enabled,
@@ -310,11 +312,11 @@ static inline uint32_t sheng_battery_thermal_bypass_update(
         return 0u;
     }
     if (!*active) {
-        if (soc_pct >= 85 && max_soc_mc >= 75000) *active = 1u;
+        if (soc_pct >= 60 && max_soc_mc >= 80000) *active = 1u;
     } else {
-        if (soc_pct < 80 || max_soc_mc < 68000) *active = 0u;
+        if (soc_pct < 58 || max_soc_mc < 70000) *active = 0u;
     }
-    return *active ? 80u : 0u;
+    return *active ? 60u : 0u;
 }
 
 /* R6: LMh/load-reactive Gold (d1) anti-overvoltage cap protecting Prime X3 (d2) on shared VDD_APC1.

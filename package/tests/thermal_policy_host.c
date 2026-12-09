@@ -476,25 +476,25 @@ static void test_battery_thermal_bypass_policy(void)
     assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, -1, 82000) == 0u && active == 0u);
     assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 95, THERMAL_NONE) == 0u && active == 0u);
 
-    /* Below entry thresholds (SoC < 85% or temp < 75 C): stays off. */
-    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 84, 80000) == 0u && active == 0u);
-    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 90, 74999) == 0u && active == 0u);
+    /* Below entry thresholds (SoC < 60% or desktop fast-charge temp < 80 C): stays off. */
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 59, 85000) == 0u && active == 0u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 85, 79999) == 0u && active == 0u);
 
-    /* Entry at SoC >= 85% and temp >= 75 C returns constant 80% bypass limit. */
-    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 85, 75000) == 80u && active == 1u);
+    /* Entry at SoC >= 60% and temp >= 80 C returns constant 60% bypass limit. */
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 60, 80000) == 60u && active == 1u);
 
-    /* Hysteresis holds in 68..74.9 C and SoC 80..84%. */
-    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 80, 68000) == 80u && active == 1u);
-    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 100, 70000) == 80u && active == 1u);
+    /* Hysteresis holds in 70..79.9 C and SoC 58..59%. */
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 58, 70000) == 60u && active == 1u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 100, 75000) == 60u && active == 1u);
 
-    /* Exits when temp drops below 68 C. */
-    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 90, 67999) == 0u && active == 0u);
+    /* Exits when temp drops below 70 C. */
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 75, 69999) == 0u && active == 0u);
 
-    /* Re-enters and exits cleanly when SoC drops below 80% or AC disconnects. */
-    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 90, 78000) == 80u && active == 1u);
-    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 79, 78000) == 0u && active == 0u);
-    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 90, 78000) == 80u && active == 1u);
-    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 0, 90, 78000) == 0u && active == 0u);
+    /* Re-enters and exits cleanly when SoC drops below 58% or AC disconnects. */
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 75, 82000) == 60u && active == 1u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 57, 82000) == 0u && active == 0u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 75, 82000) == 60u && active == 1u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 0, 75, 82000) == 0u && active == 0u);
 }
 
 int main(void)
