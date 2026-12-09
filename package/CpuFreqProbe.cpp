@@ -287,6 +287,7 @@ bool gHidBoost = true;
 bool gD0HidBoost = true;
 bool gGameKneeEnabled = true;
 bool gAntiLmhEnabled = true;
+bool gMemBcmGameCapEnabled = true;
 bool gBoostEnabled;
 bool gMemBcmEnabled = true;
 bool gThermalLegacy = false;
@@ -919,6 +920,7 @@ void governorThread(void *, wait_result_t) {
     sheng_gold_shed_state goldShedSt = {};
     sheng_render_workload_state renderWorkloadSt = {};
     sheng_game_knee_state gameKneeSt = {};
+    sheng_mem_bcm_cap_state memBcmCapSt = {};
     uint32_t curRecMask = SHENG_CPU_MASK_ALL;
     for (;;) {
         if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
@@ -928,6 +930,7 @@ void governorThread(void *, wait_result_t) {
                 goldShedSt = {};
                 renderWorkloadSt = {};
                 gameKneeSt = {};
+                memBcmCapSt = {};
                 wasSleeping = true;
             } else if (gMemBcm.ready && gMemBcm.inFlight) {
                 lockMemBcm();
@@ -954,6 +957,7 @@ void governorThread(void *, wait_result_t) {
             goldShedSt = {};
             renderWorkloadSt = {};
             gameKneeSt = {};
+            memBcmCapSt = {};
             curRecMask = __atomic_load_n(&gAppliedRecMask, __ATOMIC_ACQUIRE);
             haveSubmit = false;
             submits = gpuSubmitCount();
@@ -1332,8 +1336,14 @@ void governorThread(void *, wait_result_t) {
             uint32_t wantTier = 0;
             if (framing || busy[2] >= 700 || busy[1] >= 700 || sumBusy >= 2400) wantTier = 2;
             else if (busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 1200) wantTier = 1;
-            const uint32_t maxMemTier = sheng_game_knee_mem_bcm_max_tier(
-                (!gThermalLegacy && gGameKneeEnabled) ? 1 : 0, gameKneeActive ? 1 : 0, policy.mem_bcm_max_tier);
+            const uint32_t maxMemTier = gMemBcmGameCapEnabled
+                ? sheng_mem_bcm_effective_max_tier(
+                      &memBcmCapSt, !gThermalLegacy ? 1 : 0, renderFraming ? 1 : 0, gpuBusyPm,
+                      (gGameKneeEnabled && gameKneeActive) ? 1 : 0, pHotMc, gMemThermalActive,
+                      liveThermLevel, policy.mem_bcm_max_tier)
+                : sheng_game_knee_mem_bcm_max_tier(
+                      (!gThermalLegacy && gGameKneeEnabled) ? 1 : 0, gameKneeActive ? 1 : 0,
+                      policy.mem_bcm_max_tier);
             if (wantTier > maxMemTier) wantTier = maxMemTier;
             if (wantTier > memTier) {
                 memDownNs = 0;
@@ -1484,6 +1494,10 @@ extern "C" void sheng_cpufreq_probe(void) {
     static const char kArgAntiLmh[] CF_RO_CONST = "cpufreq-anti-lmh";
     PE_parse_boot_argn(kArgAntiLmh, &antiLmhEn, sizeof(antiLmhEn));
     gAntiLmhEnabled = (antiLmhEn != 0);
+    unsigned memBcmGameCapEn = 1;
+    static const char kArgMemBcmGameCap[] CF_RO_CONST = "cpufreq-mem-bcm-game-cap";
+    PE_parse_boot_argn(kArgMemBcmGameCap, &memBcmGameCapEn, sizeof(memBcmGameCapEn));
+    gMemBcmGameCapEnabled = (memBcmGameCapEn != 0);
     PE_parse_boot_argn("cpufreq-frame-ms", &frameMs, sizeof(frameMs));
     gBoostMs = boostMs;
     PE_parse_boot_argn("cpufreq-frame-pct", &framePct, sizeof(framePct));

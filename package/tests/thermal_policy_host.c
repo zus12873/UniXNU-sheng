@@ -531,6 +531,49 @@ static void test_anti_lmh_soft_cap(void)
     assert(sheng_anti_lmh_cap_khz(1u, 1800000u, 95000, 1, 1, 800u) == 1800000u);
 }
 
+static void test_mem_bcm_effective_max_tier(void)
+{
+    struct sheng_mem_bcm_cap_state st = {0};
+
+    /* Disabled or policy_max_tier <= 1: preserve policy_max_tier verbatim. */
+    assert(sheng_mem_bcm_effective_max_tier(&st, 0, 1, 900u, 0, 95000, 1, 2u, 2u) == 2u);
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 900u, 0, 95000, 1, 2u, 1u) == 1u);
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 900u, 0, 95000, 1, 2u, 0u) == 0u);
+
+    /* Pure CPU (!render_framing) or low-GPU 3D (< 500 pm): keep tier 2 even when hot. */
+    st.hot_latch = 0u;
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 0, 900u, 0, 92000, 1, 2u, 2u) == 2u);
+    assert(st.hot_latch == 1u);
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 499u, 0, 92000, 1, 2u, 2u) == 2u);
+
+    /* Cold heavy 3D burst (< 88 C, !mem_thermal, tl < 2, !game_knee): keep tier 2. */
+    st.hot_latch = 0u;
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 850u, 0, 87999, 0, 1u, 2u) == 2u);
+    assert(st.hot_latch == 0u);
+
+    /* Hot heavy 3D (>= 88 C): caps to tier 1 even when game_knee == 0 (CPU saturated). */
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 850u, 0, 88000, 0, 1u, 2u) == 1u);
+    assert(st.hot_latch == 1u);
+
+    /* Hysteresis holds in 84..87.9 C and releases cleanly below 84 C. */
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 500u, 0, 84000, 0, 0u, 2u) == 1u);
+    assert(st.hot_latch == 1u);
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 500u, 0, 83999, 0, 0u, 2u) == 2u);
+    assert(st.hot_latch == 0u);
+
+    /* DDR mem-thermal or live_therm_level >= 2 during heavy 3D caps to tier 1 immediately. */
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 600u, 0, 75000, 1, 0u, 2u) == 1u);
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 600u, 0, 75000, 0, 2u, 2u) == 1u);
+
+    /* game_knee_active alone continues to cap to tier 1. */
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 820u, 1, 70000, 0, 0u, 2u) == 1u);
+
+    /* Missing temp clears hot_latch cleanly. */
+    st.hot_latch = 1u;
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 820u, 0, THERMAL_NONE, 0, 0u, 2u) == 2u);
+    assert(st.hot_latch == 0u);
+}
+
 int main(void)
 {
     test_cpu_thermal_caps();
@@ -541,9 +584,10 @@ int main(void)
     test_gold_shed_mt_release();
     test_game_knee_policy();
     test_anti_lmh_soft_cap();
+    test_mem_bcm_effective_max_tier();
     test_battery_thermal_bypass_policy();
     test_gpu_thermal_and_dcvs();
     test_snapshot_freshness();
-    printf("PASS: thermal_policy_host (CPU E-first shedding, ACK P curves, gold shed + MT release, game knee, anti-LMh soft cap, DDR hyst, GPU DCVS & thermal ceiling)\n");
+    printf("PASS: thermal_policy_host (CPU E-first shedding, ACK P curves, gold shed + MT release, game knee, anti-LMh soft cap, mem_bcm cap, DDR hyst, GPU DCVS & thermal ceiling)\n");
     return 0;
 }

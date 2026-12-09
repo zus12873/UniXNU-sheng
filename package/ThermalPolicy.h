@@ -287,6 +287,47 @@ static inline uint32_t sheng_game_knee_mem_bcm_max_tier(
     return 1u;
 }
 
+/* Wave D P3-3: Sustained-3D thermal/ACV CPU mem_bcm cap decoupled from game_knee_active.
+ * During heavy 3D rendering (render_framing != 0 && gpu_busy_pm >= 500), GPU DCVS independently
+ * drives DDR bandwidth via GMU HFI (L8 peak BW table). When P-cores are saturated (>880/900 pm),
+ * game_knee releases and CPU mem_bcm previously stayed pinned at tier 2 (68.8 GB/s + ACV=8 perfmode)
+ * on 100% of active ticks even under SERIOUS thermal soak (>= 88 C / tl >= 2).
+ * Latching tier 1 (34.4 GB/s, ACV=0) when hot (>= 88 C enter, < 84 C clear), DDR mem-thermal active,
+ * or live_therm_level >= 2 eliminates redundant ACV perfmode heat soak while preserving full tier 2
+ * for cold bursts, desktop UI, pure CPU workloads (!render_framing), and low-GPU 3D (< 500 pm). */
+struct sheng_mem_bcm_cap_state {
+    uint8_t hot_latch;
+};
+
+static inline uint32_t sheng_mem_bcm_effective_max_tier(
+    struct sheng_mem_bcm_cap_state *st,
+    int enabled,
+    int render_framing,
+    uint32_t gpu_busy_pm,
+    int game_knee_active,
+    int32_t p_hot_mc,
+    int mem_thermal_active,
+    uint32_t live_therm_level,
+    uint32_t policy_max_tier)
+{
+    uint8_t hot = st ? st->hot_latch : 0u;
+    if (p_hot_mc == THERMAL_NONE) {
+        hot = 0u;
+    } else if (p_hot_mc >= 88000) {
+        hot = 1u;
+    } else if (p_hot_mc < 84000) {
+        hot = 0u;
+    }
+    if (st) st->hot_latch = hot;
+    if (!enabled || policy_max_tier <= 1u) return policy_max_tier;
+    if (game_knee_active) return 1u;
+    if (render_framing && gpu_busy_pm >= 500u &&
+        (hot != 0u || mem_thermal_active != 0 || live_therm_level >= 2u)) {
+        return 1u;
+    }
+    return policy_max_tier;
+}
+
 /* Wave 1 P3-2: VDD_APC1 smooth anti-LMh soft cap decoupled from game_knee_active.
  * Active whenever sustained AAA GPU rendering is running (render_framing != 0 && gpu_busy_pm >= 500)
  * and P-cluster temperature reaches >= 86 C — even when P-cores are 100% saturated and game_knee
