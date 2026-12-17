@@ -584,6 +584,9 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_fingerprint, CTLTYPE_STRING | CTLFLAG_RD | C
 #include "ShengPowerPolicy.h"
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern int armcpu_psci_idle_control(int set, int value) __attribute__((weak_import));
+extern int sheng_cpufreq_panel_off_park_control(int set, int value) __attribute__((weak_import));
+extern int sheng_display_standby_control(int set, int value) __attribute__((weak_import));
 
 static int unixnu_require_root(const struct sysctl_req *req) {
   if (!req->newptr) return 0;
@@ -606,6 +609,171 @@ static int unixnu_power_mode SYSCTL_HANDLER_ARGS {
 static const char d_power_mode[] BDE_DC = "Sheng platform power mode (0=auto, 1=low, 2=high)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_power_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_power_mode, "I",
             d_power_mode);
+
+
+static int unixnu_psci_idle SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&armcpu_psci_idle_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = armcpu_psci_idle_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  return armcpu_psci_idle_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_psci_idle[] BDE_DC = "Opt-in ArmCpu PSCI CPU_SUSPEND idle mode (0=off, 1=panel_off, 2=adaptive, 3=canary, 4=parked)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_psci_idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_psci_idle, "I", d_psci_idle);
+
+static int unixnu_panel_off_park SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_cpufreq_panel_off_park_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_cpufreq_panel_off_park_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_cpufreq_panel_off_park_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_panel_off_park[] BDE_DC = "Panel-off scheduler core-parking mode (0=off, 1=0x07 E-cores, 2=0x01 CPU0)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel_off_park, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_panel_off_park, "I", d_panel_off_park);
+
+static int unixnu_disp_standby SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_display_standby_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_display_standby_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_display_standby_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_disp_standby[] BDE_DC = "Opt-in display pipeline standby mode (0=off, 1=audit, 2=soft, 3=clkgate)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_disp_standby, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_disp_standby, "I", d_disp_standby);
+
+extern int sheng_panel_power_control(int set, int value) __attribute__((weak_import));
+extern int sheng_panel_power_stats(uint32_t out[8]) __attribute__((weak_import));
+static int unixnu_panel_bias_sleep SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_panel_power_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_panel_power_control(0, 0);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int rc = sheng_panel_power_control(1, value);
+  return rc == -2 ? EINVAL : rc == -1 ? ENOMEM : rc ? ENODEV : 0;
+}
+static const char d_panel_bias_sleep[] BDE_DC =
+    "Panel bias off in standby (0=keep, 1=only for platform sleep, 2=every screen-off); the wake powers the panel up from cold";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel_bias_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_panel_bias_sleep, "I", d_panel_bias_sleep);
+
+extern int sheng_cpufreq_bright_save_control(int set, int value) __attribute__((weak_import));
+static int unixnu_bright_save SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_cpufreq_bright_save_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_cpufreq_bright_save_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_cpufreq_bright_save_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_bright_save[] BDE_DC = "Bright-screen CPU/DDR/GPU idle saver (0=off, 1=Wave B1)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bright_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_bright_save, "I", d_bright_save);
+
+extern int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));
+static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&armcpu_sleep_psci_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = armcpu_sleep_psci_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0) return EINVAL;
+  return armcpu_sleep_psci_control(1, (uint32_t)value) < 0 ? ENOMEM : 0;
+}
+static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x41000044=cluster power collapse)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_sleep_psci, "I", d_sleep_psci);
+
+extern int native_ufs_ah8_control(int set, int value) __attribute__((weak_import));
+static int unixnu_ufs_ah8 SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&native_ufs_ah8_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = native_ufs_ah8_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return native_ufs_ah8_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_ufs_ah8[] BDE_DC = "UFS Auto-Hibern8 idle timer in ms (0=off, 1..1000)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_ah8, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_ufs_ah8, "I", d_ufs_ah8);
+
+extern volatile uint32_t native_ufs_readv_enabled __attribute__((weak_import));
+static int unixnu_ufs_readv SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&native_ufs_readv_enabled) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&native_ufs_readv_enabled, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value != 0 && value != 1) return EINVAL;
+  __atomic_store_n(&native_ufs_readv_enabled, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_ufs_readv[] BDE_DC = "UFS pipelined multi-slot store reads (0=single run, 1=pipelined)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_readv, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_ufs_readv, "I", d_ufs_readv);
+
+extern int sheng_wifi_aspm_control(int set, int value) __attribute__((weak_import));
+static int unixnu_wifi_aspm SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_wifi_aspm_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_wifi_aspm_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_wifi_aspm_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_wifi_aspm[] BDE_DC = "WCN7850 PCIe ASPM L1 post-load control (0=off, 1=L1)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_aspm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_wifi_aspm, "I", d_wifi_aspm);
+
+extern volatile uint32_t sheng_wifi_sleep_off_enabled __attribute__((weak_import));
+extern volatile uint32_t sheng_wifi_sleep_stats[6] __attribute__((weak_import));
+static int unixnu_wifi_sleep_off SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_wifi_sleep_off_enabled) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || value > 2) return EINVAL;
+  __atomic_store_n(&sheng_wifi_sleep_off_enabled, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_wifi_sleep_off[] BDE_DC = "Wi-Fi across platform sleep (0=keep, 1=radio off, 2=also MHI M3)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_sleep_off, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_wifi_sleep_off, "I", d_wifi_sleep_off);
+
 
 static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -685,6 +853,45 @@ static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
 static const char d_pm_settings[] BDE_DC = "Sheng power policy mode, IOPM settings mask, and live power state";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pm_settings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pm_settings, "A",
             d_pm_settings);
+
+// Runtime Bluetooth 2.4 GHz Wi-Fi/AWDL coexistence policy (-1=auto, 0=off, 1=on) and sleep/wake telemetry.
+extern int sheng_bt_coex_ctl(int set, int value) __attribute__((weak_import));
+extern size_t sheng_bt_coex_diag(char *out, size_t capacity) __attribute__((weak_import));
+static int unixnu_bt_coex SYSCTL_HANDLER_ARGS {
+  (void)arg1;
+  (void)arg2;
+  if (!sheng_bt_coex_ctl) return ENOTSUP;
+  int value = sheng_bt_coex_ctl(0, 0);
+  if (value < -1) return ENOENT;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  return sheng_bt_coex_ctl(1, value) < -1 ? EINVAL : 0;
+}
+static const char d_bt_coex[]
+#if defined(__APPLE__)
+    __attribute__((section("__DATA_CONST,__const")))
+#endif
+    = "Bluetooth 2.4 GHz Wi-Fi/AWDL LE scan coexistence mode (-1=auto, 0=off, 1=on)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bt_coex, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_bt_coex, "I", d_bt_coex);
+
+static int unixnu_bt_coex_diag SYSCTL_HANDLER_ARGS {
+  (void)oidp;
+  (void)arg1;
+  (void)arg2;
+  if (!sheng_bt_coex_diag) return ENOTSUP;
+  char text[256];
+  const size_t length = sheng_bt_coex_diag(text, sizeof text);
+  if (!length) return ENOENT;
+  return SYSCTL_OUT(req, text, length + 1);
+}
+static const char d_bt_coex_diag[]
+#if defined(__APPLE__)
+    __attribute__((section("__DATA_CONST,__const")))
+#endif
+    = "Bluetooth 2.4 GHz Wi-Fi/AWDL coexistence and platform sleep/wake recovery telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bt_coex_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_bt_coex_diag, "A", d_bt_coex_diag);
 
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
@@ -1805,3 +2012,45 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
   IOFreeAligned(chunk, DiagChunk);
   return rc;
 }
+
+// Runtime USB Type-C role policy (-1=auto, 0=off, 1=device, 2=host) and SuperSpeed / UCSI Alt-Mode / sleep diagnostics.
+#if defined(__APPLE__)
+#define SHENG_USB_DIAG_WEAK __attribute__((weak_import))
+#define SHENG_USB_DIAG_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define SHENG_USB_DIAG_WEAK __attribute__((weak))
+#define SHENG_USB_DIAG_CONST
+#endif
+extern int qcom_dwc3_set_role_mode(int mode) SHENG_USB_DIAG_WEAK;
+extern int qcom_dwc3_get_role_mode(void) SHENG_USB_DIAG_WEAK;
+extern unsigned qcom_dwc3_format_diag(char *buf, unsigned size) SHENG_USB_DIAG_WEAK;
+
+static int unixnu_usb_role SYSCTL_HANDLER_ARGS {
+  (void)arg1;
+  (void)arg2;
+  if (!qcom_dwc3_get_role_mode || !qcom_dwc3_set_role_mode) return ENOTSUP;
+  int value = qcom_dwc3_get_role_mode();
+  if (value < -1) return ENOENT;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  return qcom_dwc3_set_role_mode(value);
+}
+static const char d_usb_role[] SHENG_USB_DIAG_CONST =
+    "USB Type-C role policy (-1=auto UCSI/VBUS, 0=off, 1=force device, 2=force host)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_usb_role, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_usb_role, "I", d_usb_role);
+
+static int unixnu_usb_diag SYSCTL_HANDLER_ARGS {
+  (void)oidp;
+  (void)arg1;
+  (void)arg2;
+  if (!qcom_dwc3_format_diag) return ENOTSUP;
+  char text[256];
+  const unsigned length = qcom_dwc3_format_diag(text, sizeof text);
+  if (!length) return ENOENT;
+  return SYSCTL_OUT(req, text, (size_t)length + 1);
+}
+static const char d_usb_diag[] SHENG_USB_DIAG_CONST =
+    "USB Type-C role, SuperSpeed orientation, UCSI Alt-Mode and sleep/wake diagnostics";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_usb_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_usb_diag, "A", d_usb_diag);
