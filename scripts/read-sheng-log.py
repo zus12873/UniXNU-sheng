@@ -296,10 +296,12 @@ def fetch(port_path, out, reboot, retries=6, expected_tag=None):
     h = header(window)
     if expected_tag and h['tag'].split(b'\0', 1)[0].decode(errors='replace') != expected_tag:
         h['export_bytes'] = h['diag_bytes'] = 0
-    # The export region below the window, read from userdata on the reader (the same partition lookup as its init).
+    # The export region below the window, read from the macOS root partition on the reader (the same
+    # partition lookup as its init): "macos" when the GPT has it (macOS + HyperOS dual boot), else "userdata".
     def region(first, size, name):
         blocks = (size + BLOCK - 1) // BLOCK
-        made = run('P=; for u in /sys/class/block/*/uevent; do grep -q "^PARTNAME=userdata$" "$u" && P=$(basename $(dirname "$u")); done; '
+        made = run('P=; for u in /sys/class/block/*/uevent; do grep -q "^PARTNAME=macos$" "$u" && P=$(basename $(dirname "$u")) && break; done; '
+                   'if [ -z "$P" ]; then for u in /sys/class/block/*/uevent; do grep -q "^PARTNAME=userdata$" "$u" && P=$(basename $(dirname "$u")) && break; done; fi; '
                    'B=$(( $(cat /sys/class/block/$P/size) / 8 )); '
                    f'dd if=/dev/$P of=/run/{name}.bin bs=4096 skip=$((B - {LOG_BLOCKS} - {h["export_below"]} + {first})) '
                    f'count={blocks} 2>/dev/null; wc -c < /run/{name}.bin', 300)
