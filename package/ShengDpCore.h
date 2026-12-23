@@ -846,17 +846,17 @@ static inline int sheng_dp_check_eq(const uint8_t st[6], uint8_t lanes)
 
 // What to do about a short HPD pulse, from DPCD 0x200..0x207 read waited_ms after it. A dock whose HDMI output follows a new mode answers
 // "no display" or "link not locked" for a moment. Taken for an unplug, that made macOS lose the mode it had just set, so an answer has to
-// stay bad for SHENG_DP_IRQ_SETTLE_MS. A cable that is really pulled is told by the Alt-Mode event, without this wait.
+// stay bad for SHENG_DP_IRQ_SETTLE_MS. A display that is there but has lost the link does not find it again without a training, so that is
+// given up after SHENG_DP_LINK_SETTLE_MS. A cable that is really pulled is told by the Alt-Mode event, without this wait.
 #define SHENG_DP_IRQ_POLL_MS 50u
 #define SHENG_DP_IRQ_SETTLE_MS 1500u
+#define SHENG_DP_LINK_SETTLE_MS 200u
 enum { SHENG_DP_IRQ_KEEP = 0, SHENG_DP_IRQ_WAIT = 1, SHENG_DP_IRQ_LOST = 2 };
 static inline int sheng_dp_irq_action(int read_ok, const uint8_t status[8], uint8_t lanes, uint32_t waited_ms)
 {
-    if (read_ok && status && (status[0] & 0x3fu) != 0u &&
-        sheng_dp_check_cr(status + 2, lanes) && sheng_dp_check_eq(status + 2, lanes)) {
-        return SHENG_DP_IRQ_KEEP;
-    }
-    return waited_ms < SHENG_DP_IRQ_SETTLE_MS ? SHENG_DP_IRQ_WAIT : SHENG_DP_IRQ_LOST;
+    const int sink = read_ok && status && (status[0] & 0x3fu) != 0u;
+    if (sink && sheng_dp_check_cr(status + 2, lanes) && sheng_dp_check_eq(status + 2, lanes)) return SHENG_DP_IRQ_KEEP;
+    return waited_ms < (sink ? SHENG_DP_LINK_SETTLE_MS : SHENG_DP_IRQ_SETTLE_MS) ? SHENG_DP_IRQ_WAIT : SHENG_DP_IRQ_LOST;
 }
 
 // The place of a mode in what a display offers, or -1.

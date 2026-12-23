@@ -60,7 +60,13 @@ static void IOLockUnlock(IOLock *l) {CHECK(!--l->depth);}
 #define IOLog(...) ((void)0)
 static bool mapWin(MmioWin &w, uint64_t, uint64_t) {return w.va != 0;}
 static bool waitMask(uintptr_t, uint32_t, uint32_t, uint32_t, unsigned, unsigned) {return true;}
-static bool dpTrainAt(ShengDpState *, uint32_t, uint8_t, bool) {return true;}
+static std::vector<uint32_t> trains;                // the rates of the link trainings
+static bool trainingWorks = true;
+static bool dpTrainAt(ShengDpState *st, uint32_t rate, uint8_t, bool) {
+    CHECK(!timing);                                 // never under a running timing engine
+    trains.push_back(rate); st->linkClkOn = true; st->snap.trained = trainingWorks; if (trainingWorks) st->snap.link_rate_khz = rate;
+    return trainingWorks;
+}
 static bool dpProgramStream(ShengDpState *st, const ShengDpTiming &, bool, bool) {return st->pixelClkOn = true;}
 static void dpCtrlMainlinkDisable(ShengDpState *) {}
 static void dispccDisableLinkClks(ShengDpState *st) {st->linkClkOn = st->pixelClkOn = false;}
@@ -118,14 +124,31 @@ static void modeChanges() {
     };
     const auto change = [&](const ShengDpTiming &t) {sheng_dp_dpu_stop(); CHECK(sheng_dp_dpu_start(&t, 0, 0, true));};
 
-    // The dock has no display, or no lock, for 400 ms. The picture must stay, and so the mode.
+    // The first picture goes out on the link just trained. Every later mode cuts the stream, and a dock then drops the link for good
+    // (2279W: lanes=0/0 1.5 s after the change), so the link is trained again at the rate it had.
+    trains.clear(); plug(); CHECK(trains.empty());
+    change(hd); CHECK(trains == std::vector<uint32_t>({270000}) && !st.dpuRestarting && st.dpuActive);
+    CHECK(sheng_dp_dpu_start(&fhd, 0, 0, true) && trains.size() == 2);        // merged plug events: no stop in between
+    // A mode the link is too slow for: once, at the higher rate.
+    trains.clear(); st.snap.dpcd.max_link_rate_khz = 540000; ShengDpTiming qhd = timingOf(2560, 1440, 241500);
+    change(qhd); CHECK(trains == std::vector<uint32_t>({540000}));
+    change(hd); CHECK(trains == std::vector<uint32_t>({540000, 540000}));     // and it stays there
+    // The training fails: the worker is told to begin again instead of leaving a dark display.
+    plug(); trainingWorks = false; sheng_dp_dpu_stop();
+    CHECK(!sheng_dp_dpu_start(&hd, 0, 0, true) && st.dirty && !st.dpuRestarting && !st.dpuActive && !keeps(notice));
+    trainingWorks = true;
+
+    // The dock has no display for 400 ms, or no lock for 100 ms. The picture must stay, and so the mode.
     for (const bool sink : {false, true}) {
         plug(); change(hd);
         dockSays(sink ? 1 : 0, sink ? 0x11 : 0x77, sink ? 0 : 1);
-        const uint64_t t0 = nowMs;
-        asleep = [&] {if (nowMs - t0 >= 400) dockSays(1, 0x77, 1);};
-        CHECK(keeps(pulse) && nowMs - t0 == 400 && !st.irqWaitedMs);
+        const uint64_t t0 = nowMs, bad = sink ? 100 : 400;
+        asleep = [&] {if (nowMs - t0 >= bad) dockSays(1, 0x77, 1);};
+        CHECK(keeps(pulse) && nowMs - t0 == bad && !st.irqWaitedMs);
     }
+    // No lock for longer: only a training helps.
+    plug(); dockSays(1, 0, 0);
+    {const uint64_t t0 = nowMs; CHECK(!keeps(pulse) && nowMs - t0 == SHENG_DP_LINK_SETTLE_MS);}
     // Nothing wrong: one look, no wait. A notification without a pulse: not even a look.
     plug(); looks = 0;
     CHECK(keeps(pulse) && looks == 1); CHECK(keeps(notice) && looks == 1);

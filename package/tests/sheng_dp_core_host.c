@@ -572,12 +572,17 @@ static void test_irq_settle_and_resume(void)
     CHECK(sheng_dp_irq_action(1, good, 2u, SHENG_DP_IRQ_SETTLE_MS) == SHENG_DP_IRQ_KEEP);   // recovered at the last look
     CHECK(sheng_dp_irq_action(1, good, 4u, 0u) == SHENG_DP_IRQ_WAIT);                       // two of four lanes
     CHECK(sheng_dp_irq_action(1, half, 1u, 0u) == SHENG_DP_IRQ_KEEP);
-    const uint8_t *bad[] = {noSink, cpOnly, noLock, noAlign, half};
+    // A display that is there but not locked does not lock again without a training: that is known much sooner.
+    const struct {const uint8_t *status; uint32_t limit;} bad[] = {
+        {noSink, SHENG_DP_IRQ_SETTLE_MS}, {cpOnly, SHENG_DP_IRQ_SETTLE_MS},
+        {noLock, SHENG_DP_LINK_SETTLE_MS}, {noAlign, SHENG_DP_LINK_SETTLE_MS}, {half, SHENG_DP_LINK_SETTLE_MS},
+    };
     for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
-        CHECK(sheng_dp_irq_action(1, bad[i], 2u, 0u) == SHENG_DP_IRQ_WAIT);
-        CHECK(sheng_dp_irq_action(1, bad[i], 2u, SHENG_DP_IRQ_SETTLE_MS - 1u) == SHENG_DP_IRQ_WAIT);
-        CHECK(sheng_dp_irq_action(1, bad[i], 2u, SHENG_DP_IRQ_SETTLE_MS) == SHENG_DP_IRQ_LOST);
+        CHECK(sheng_dp_irq_action(1, bad[i].status, 2u, 0u) == SHENG_DP_IRQ_WAIT);
+        CHECK(sheng_dp_irq_action(1, bad[i].status, 2u, bad[i].limit - 1u) == SHENG_DP_IRQ_WAIT);
+        CHECK(sheng_dp_irq_action(1, bad[i].status, 2u, bad[i].limit) == SHENG_DP_IRQ_LOST);
     }
+    CHECK(SHENG_DP_LINK_SETTLE_MS < SHENG_DP_IRQ_SETTLE_MS && SHENG_DP_LINK_SETTLE_MS % SHENG_DP_IRQ_POLL_MS == 0u);
     CHECK(sheng_dp_irq_action(0, good, 2u, 0u) == SHENG_DP_IRQ_WAIT);                       // AUX did not answer
     CHECK(sheng_dp_irq_action(0, good, 2u, SHENG_DP_IRQ_SETTLE_MS) == SHENG_DP_IRQ_LOST);
     CHECK(sheng_dp_irq_action(1, NULL, 2u, SHENG_DP_IRQ_SETTLE_MS) == SHENG_DP_IRQ_LOST);

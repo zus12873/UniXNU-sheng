@@ -1128,6 +1128,8 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
     ShengDpDpuPlan plan;
     if (!sheng_dp_dpu_plan_mode(&mode, &plan)) return false;
 
+    // A stream that was running is cut here, or was by the display's own stop just before.
+    const bool cut = st->dpuActive || st->dpuRestarting;
     if (st->dpuActive) dpDpuStopLocked(st);
 
     // Pause active DP stream cleanly before reprogramming PIXEL0_RCG / MSA / TU.
@@ -1138,19 +1140,21 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
         wr32(lnk, SHENG_DP_STATE_CTRL, 0u);
     }
 
-    // Retrain at a higher link rate if the requested mode exceeds current trained link budget.
-    const uint32_t curCap = sheng_dp_max_pclk_for_link(st->snap.link_rate_khz, st->snap.link_lanes);
-    if (mode.pixel_clock_khz > curCap) {
+    // Train the link again after a cut: the sink loses it (a dock with an AOC 2279W: lanes=0/0 from the change of mode on) and stays dark
+    // until it is trained. Also when the mode needs a higher rate than the link has.
+    const uint32_t prevRate = st->snap.link_rate_khz;
+    uint32_t rate = prevRate;
+    if (mode.pixel_clock_khz > sheng_dp_max_pclk_for_link(prevRate, st->snap.link_lanes)) {
         const uint32_t dpcdMax = st->snap.dpcd.max_link_rate_khz;
         const uint32_t needRate = sheng_dp_choose_link_rate(&mode, st->snap.link_lanes, dpcdMax);
-        if (needRate > st->snap.link_rate_khz && needRate <= dpcdMax) {
-            const uint32_t prevRate = st->snap.link_rate_khz;
-            const uint8_t prevLanes = st->snap.link_lanes;
-            const bool rev = st->snap.reverse != 0u;
-            if (!dpTrainAt(st, needRate, prevLanes, rev)) {
-                (void)dpTrainAt(st, prevRate, prevLanes, rev);
-                return false;
-            }
+        if (needRate > prevRate && needRate <= dpcdMax) rate = needRate;
+    }
+    if (cut || rate != prevRate) {
+        const uint8_t lanes = st->snap.link_lanes;
+        const bool rev = st->snap.reverse != 0u;
+        if (!dpTrainAt(st, rate, lanes, rev)) {
+            if (rate != prevRate) (void)dpTrainAt(st, prevRate, lanes, rev);
+            return false;
         }
     }
 
@@ -2035,8 +2039,10 @@ bool sheng_dp_dpu_start(const struct ShengDpTiming *mode, uint32_t iova, uint32_
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !mode) return false;
     IOLockLock(st->lock);
+    const bool restart = st->dpuActive || st->dpuRestarting;
     const bool ok = dpDpuStartLocked(st, *mode, iova, stride, solid_black);
     st->dpuRestarting = false;
+    if (!ok && restart) st->dirty = true;   // no picture any more: the worker finds the display again
     if (ok) {
         st->keepMode = *mode;
         memcpy(st->keepEdid, st->edidRaw, sizeof(st->keepEdid));
